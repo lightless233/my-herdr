@@ -1,2 +1,9 @@
+# Herdr generated mod typing helpers
 mods/*/gpui-kit.d.ts
 mods/*/jsconfig.json
+
+# Local runtime & OS files
+.runtime/
+.DS_Store
+Thumbs.db
+*.log
