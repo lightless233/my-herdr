@@ -1,10 +1,12 @@
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, terminals, window } from "herdr";
+import { agents, checking, closeOverlay, exec, keys, knownAgents, machines, openOverlay, panes, props, run, setShared, shared, spaces, terminals, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 import { canForkTarget, openForkRunner } from "./fork.js";
 import { openForkTree } from "./tree.js";
 import { sidebarMetrics } from "./sidebar.js";
+
+const KNOWN_AGENTS_KEY = "new-menu.agents";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -81,6 +83,28 @@ export class SidebarMenu {
       });
       return;
     }
+    if (options.menu === "space-new") {
+      this.scroll = ScrollHandle.new();
+      const space = spaces().find(s => s.id === options.space) ?? spaces().find(s => s.active) ?? null;
+      const machine = space?.machine ?? null;
+      const where = machine ?? "";
+      this.knownList = shared(KNOWN_AGENTS_KEY)?.[where] ?? [];
+      this.knownLoaded = false;
+      this.knownFailed = false;
+      if (!checking()) {
+        cx.spawn(async cx => {
+          try {
+            this.knownList = await knownAgents({ on: machine });
+            this.knownLoaded = true;
+            setShared(KNOWN_AGENTS_KEY, { ...(shared(KNOWN_AGENTS_KEY) ?? {}), [where]: this.knownList });
+          } catch {
+            this.knownFailed = true;
+          }
+          cx.notify();
+        });
+      }
+      return;
+    }
     if (options.menu !== "space") return;
     const space = spaces().find(s => s.id === options.space);
     const cwd = space && place(space, panes());
@@ -147,6 +171,19 @@ export class SidebarMenu {
       },
     });
     return [
+      {
+        label: "New tab / agent…",
+        icon: "plus",
+        action: () => {
+          closeOverlay(props().overlay);
+          openOverlay({
+            mod: "unified-side",
+            kind: "popup",
+            width: 244,
+            props: { menu: "space-new", space: id },
+          });
+        },
+      },
       command("Rename", "square-pen", "space.rename"),
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
@@ -365,8 +402,104 @@ export class SidebarMenu {
     }
   }
 
+  spaceNewRender(t, m) {
+    const close = () => closeOverlay(props().overlay);
+    const space = spaces().find(s => s.id === this.options.space) ?? spaces().find(s => s.active) ?? null;
+    const activeSpace = spaces().find(s => s.active);
+    const launchInSpace = (argv = null) => {
+      close();
+      if (space?.id && activeSpace?.id !== space.id) {
+        run("space.select", { id: space.id });
+      }
+      run("tab.new", {
+        ...(space?.id ? { space: space.id } : {}),
+        ...(argv ? { argv } : {}),
+      });
+    };
+
+    const list = Array.isArray(this.knownList) ? this.knownList : [];
+    const installed = list.filter(a => a.installed);
+    const choices = this.knownFailed ? installed : [...installed, ...list.filter(a => !a.installed).slice(0, 2)];
+    const actionItems = [
+      { key: "terminal", enabled: true, action: () => launchInSpace(null) },
+      ...choices.map(a => ({ key: a.key, enabled: a.installed, action: () => launchInSpace(a.run) })),
+    ];
+    const enabledCount = actionItems.filter(x => x.enabled).length;
+    if (this.at >= actionItems.length || !actionItems[this.at]?.enabled) this.at = 0;
+
+    const fill = markFill(t, shared("space.colors")?.[space?.id] ?? DEFAULT_COLOR);
+    const row = (id, glyph, label, hint, enabled, idx, action) => h_flex()
+      .id(`space-new-item-${id}`).h(m.rowH).px(8).gap(9).rounded(7).items_center().flex_none()
+      .text_color(enabled ? t.foreground : t.dim)
+      .when(enabled && idx === this.at, el => el.bg(t.selected))
+      .when(enabled, el => el.hover(s => s.bg(t.hover)).cursor_pointer()
+        .on_click((_e, cx) => { this.at = idx; action(); cx.notify(); }))
+      .child(glyph)
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(hint), el => el.child(div().flex_none().text_size(m.hint).text_color(t.dim).child(hint)));
+
+    const moveSelection = (dir) => {
+      if (!enabledCount) return;
+      for (let step = 0; step < actionItems.length; step++) {
+        this.at = (this.at + (dir > 0 ? 1 : actionItems.length - 1)) % actionItems.length;
+        if (actionItems[this.at]?.enabled) break;
+      }
+    };
+
+    return v_flex().id("sheet-space-new-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(m.base)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          close();
+        } else if (e.key === "up" || e.key === "down") {
+          moveSelection(e.key === "down" ? 1 : -1);
+          if (choices.length > 9 && this.at > 0) this.scroll?.scroll_to_item(this.at - 1);
+        } else if (e.key === "enter") {
+          const item = actionItems[this.at];
+          if (item?.enabled) item.action();
+        } else if (!e.modifiers?.control && !e.modifiers?.platform && !e.modifiers?.alt && /^[1-9]$/.test(e.key)) {
+          const agent = installed[Number(e.key) - 1];
+          if (!agent) return;
+          launchInSpace(agent.run);
+        } else {
+          return;
+        }
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .when(Boolean(space), el => el.child(
+        h_flex().h(Math.max(26, m.headH)).px(8).mb(3).gap(7).flex_none().items_center().border_b(1).border_color(t.border)
+          .child(div().size(8).rounded(2).flex_none().bg(fill))
+          .child(div().flex_1().min_w(0).truncate().text_size(m.sub).font_medium().text_color(t.muted).child(space.name))
+          .when(Boolean(space.machine), s => s.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(space.machine))),
+      ))
+      .child(row(
+        "terminal",
+        svg("icons/shell.svg").size(m.subIcon).flex_none().text_color(t.muted),
+        "Terminal",
+        this.shortcutHint("tab.new"),
+        true,
+        0,
+        () => launchInSpace(null),
+      ))
+      .child(div().px(8).pt(7).pb(3).flex_none().text_size(m.hint).text_color(t.dim).child("Start an agent"))
+      .child(v_flex().id("space-new-agents").w_full().min_h(0)
+        .when(choices.length > 9, el => el.h(Math.min(340, m.rowH * 8)).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
+        .children(choices.map((a, i) => {
+          const glyph = a.icon
+            ? (a.tint ? svg(a.icon).size(m.subIcon).flex_none().text_color(t.foreground) : image(a.icon).size(m.subIcon).flex_none())
+            : icon("terminal", m.subIcon).text_color(t.muted);
+          const hint = a.installed ? (i < 9 ? String(i + 1) : "") : "not installed";
+          return row(a.key, glyph, a.name, hint, a.installed, i + 1, () => launchInSpace(a.run));
+        }))
+        .when(this.knownFailed || list.length === 0, el => el.child(
+          div().px(8).py(6).text_size(m.sub).text_color(t.dim)
+            .child(this.knownFailed ? "Could not check installed agents" : this.knownLoaded ? "No agents found" : "Checking installed agents…"),
+        )));
+  }
+
   render(t) {
     const m = sidebarMetrics();
+    if (this.options.menu === "space-new") return this.spaceNewRender(t, m);
     const menu = this.menuItems();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(m.base)

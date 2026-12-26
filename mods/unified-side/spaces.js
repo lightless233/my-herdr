@@ -108,6 +108,7 @@ export class SpaceList {
     this.persist = persist;
     this.git = {}; // location key -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // location key -> when it was last looked at
+    this.hoveredSpace = null;
     this.unsure = new Set(); // locations git couldn't answer for (a machine away)
     this.pending = new Set(); // locations to look at next
     this.busy = {}; // pane -> an agent working or a program in front of its shell
@@ -351,7 +352,7 @@ export class SpaceList {
   }
 
   menu(w) {
-    openOverlay({ mod: "unified-side", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
+    openOverlay({ mod: "unified-side", kind: "popup", width: 224, props: { menu: "space", space: w.id } });
   }
 
   toggleSpaceFold(id, cx) {
@@ -554,8 +555,19 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
+  openNewMenu(w, event) {
+    openOverlay({
+      mod: "unified-side",
+      kind: "popup",
+      at: event?.bounds ? railFlyoutAt(event) : "pointer",
+      width: 244,
+      props: { menu: "space-new", space: w.id },
+    });
+  }
+
   row({ w, i, g, tree }, t, fill, fromIndex, sp, m, spaceAgents = [], topGap = false, expandedKids = false) {
     const on = w.active;
+    const hovered = this.hoveredSpace === w.id;
     const childFocused = expandedKids && spaceAgents.some(x => x.agent.focused);
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
@@ -565,12 +577,14 @@ export class SpaceList {
       ? spaceAgents.reduce((top, x) => urgency(x.state) > urgency(top) ? x.state : top, null)
       : null;
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const addBtnSize = Math.max(18, Math.round(20 * m.scale));
+    const showAdd = hovered || on;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .when(topGap, el => el.mt(6))
       .pl(4)
-      .pr(8)
+      .pr(6)
       .h(tree ? m.treeRowH : m.rowH)
       .flex_none()
       .justify_center()
@@ -578,6 +592,11 @@ export class SpaceList {
       .when(on && !childFocused, (el) => el.bg(t.selected))
       .when(on && childFocused, (el) => el.hover((s) => s.bg(t.hover)))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_hover((over, cx) => {
+        if (over) this.hoveredSpace = w.id;
+        else if (this.hoveredSpace === w.id) this.hoveredSpace = null;
+        cx.notify();
+      })
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -633,7 +652,19 @@ export class SpaceList {
           .child(g ? this.gitTail(g, tree, w.name, t, m) : div().flex_1())
           .when(hasAgents && folded, el => el.child(h_flex().flex_none().items_center().gap(4)
             .child(div().text_size(m.sub).text_color(t.dim).child(String(spaceAgents.length)))
-            .when(Boolean(topStatus) && topStatus !== "idle", s => s.child(mark(t, topStatus, true, m))))),
+            .when(Boolean(topStatus) && topStatus !== "idle", s => s.child(mark(t, topStatus, true, m)))))
+          .when(showAdd, el => el.child(
+            h_flex().id(`space-new-${w.id}`).size(addBtnSize).flex_none().items_center().justify_center().rounded(5)
+              .text_color(hovered ? t.muted : t.dim).when(!hovered, btn => btn.opacity(0.65))
+              .hover(s => s.bg(t.hover).text_color(t.foreground).opacity(1))
+              .cursor_pointer().tooltip(`New in ${w.name}`)
+              .on_mouse_down("left", (e, cx) => {
+                cx.stop_propagation();
+                this.openNewMenu(w, e);
+              })
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+              .child(svg("mods/workspace-chrome/plus.svg").size(m.smIcon)),
+          )),
       );
   }
 
