@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { agents, closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, terminals, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 import { sidebarMetrics } from "./sidebar.js";
 
@@ -55,6 +55,16 @@ export function icon(name, size) {
   return svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
 }
 
+export function openDetailsDialog(target) {
+  openOverlay({
+    mod: "unified-side",
+    kind: "dialog",
+    width: 620,
+    height: 560,
+    props: { details: target },
+  });
+}
+
 export class SidebarMenu {
   constructor(options, cx) {
     this.options = options;
@@ -62,13 +72,14 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
-    if (options.menu !== "space") {
+    if (options.menu === "machines") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
         try { this.coreMachines = await coreMachines(); cx.notify(); } catch {}
       });
       return;
     }
+    if (options.menu !== "space") return;
     const space = spaces().find(s => s.id === options.space);
     const cwd = space && place(space, panes());
     if (!cwd) return;
@@ -85,6 +96,12 @@ export class SidebarMenu {
         }
       } catch {}
     });
+  }
+
+  shortcutHint(name, targetId = null) {
+    const k = keys().find(b => b.section === "global"
+      && (b.action === name || (targetId && b.action === `${name}:${targetId}`)));
+    return formatShortcut(k?.keys, window()?.platform === "macos");
   }
 
   machines() {
@@ -111,17 +128,22 @@ export class SidebarMenu {
 
   spaceItems() {
     const { space: id } = this.options;
-    const command = (label, icon, name) => ({ label, icon, hint: formatShortcut(keys().find(b => b.section === "global"
-      && (b.action === name || b.action === `${name}:${id}`))?.keys, window()?.platform === "macos"), action: () => {
-      closeOverlay(props().overlay);
-      run(name, { id });
-    } });
-    const worktree = (label, action) => ({ label, icon: "git-branch", action: () => {
-      closeOverlay(props().overlay);
-      openOverlay({ mod: "worktree", kind: "dialog",
-        ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
-        props: { space: id, action } });
-    } });
+    const command = (label, iconName, name) => ({
+      label, icon: iconName, hint: this.shortcutHint(name, id),
+      action: () => {
+        closeOverlay(props().overlay);
+        run(name, { id });
+      },
+    });
+    const worktree = (label, action) => ({
+      label, icon: "git-branch",
+      action: () => {
+        closeOverlay(props().overlay);
+        openOverlay({ mod: "worktree", kind: "dialog",
+          ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
+          props: { space: id, action } });
+      },
+    });
     return [
       command("Rename", "square-pen", "space.rename"),
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
@@ -131,15 +153,183 @@ export class SidebarMenu {
     ];
   }
 
+  agentItems() {
+    const { terminal, pane, tab, space } = this.options;
+    const allPanes = panes();
+    const paneObj = pane ? allPanes.find(p => p.pane === pane) : null;
+    const agent = agents().find(a => a.address === terminal) ?? (pane ? agents().find(a => a.pane === pane) : null);
+    const term = terminal ? terminals().find(t => t.address === terminal) : null;
+    const pinned = Boolean(agent?.pinned || term?.labels?.["herdr.pinned"]);
+    const tabId = tab || agent?.tab || paneObj?.tab || null;
+    const panesInTab = tabId ? allPanes.filter(p => p.tab === tabId) : [];
+    const singlePane = panesInTab.length === 1;
+    const hasManualPane = Boolean(paneObj?.name?.trim());
+    const close = () => closeOverlay(props().overlay);
+
+    const renameAction = () => {
+      close();
+      // Keep single-pane tab & sidebar title in sync: edit tab name unless pane.name already overrides it.
+      if (singlePane && tabId && !hasManualPane) run("tab.rename", { id: tabId });
+      else if (pane) run("pane.rename", { pane });
+    };
+
+    return [
+      ...(pane ? [{ label: "Rename", icon: "square-pen", hint: singlePane ? this.shortcutHint("tab.rename") : "", action: renameAction }] : []),
+      ...(terminal ? [{
+        label: pinned ? "Unpin" : "Pin to top",
+        icon: pinned ? "pin-off" : "pin",
+        action: () => {
+          close();
+          run("terminal.pin", { terminal, pinned: !pinned });
+        },
+      }] : []),
+      {
+        label: "Details",
+        icon: "file-text",
+        action: () => {
+          close();
+          openDetailsDialog({ terminal, pane, tab: tabId, space });
+        },
+      },
+      ...(pane ? [{
+        label: "Close",
+        icon: "x",
+        separated: true,
+        action: () => {
+          close();
+          run("pane.close", { pane });
+        },
+      }] : []),
+    ];
+  }
+
+  helperItems() {
+    const { terminal, space } = this.options;
+    const agent = agents().find(a => a.address === terminal);
+    if (agent?.pane) {
+      this.options = { ...this.options, pane: agent.pane, tab: agent.tab, space: agent.space };
+      return this.agentItems();
+    }
+    const term = terminals().find(t => t.address === terminal);
+    const name = term?.name || term?.template || term?.program?.name || terminal;
+    const close = () => closeOverlay(props().overlay);
+    return [
+      { label: "Peek", icon: "square", action: () => { close(); run("terminal.peek", { terminal }); } },
+      { label: "Keep as tab", icon: "plus", action: () => { close(); run("terminal.keep", { terminal, place: "tab" }); } },
+      {
+        label: "Details",
+        icon: "file-text",
+        action: () => {
+          close();
+          openDetailsDialog({ terminal, space });
+        },
+      },
+      {
+        label: "Close",
+        icon: "x",
+        separated: true,
+        action: () => {
+          close();
+          openOverlay({
+            mod: "confirm",
+            kind: "dialog",
+            width: 420,
+            height: 210,
+            props: {
+              title: "Close helper?",
+              detail: `Terminate background helper "${name}" (${terminal})?`,
+              command: { name: "terminal.kill", args: { terminal } },
+            },
+          });
+        },
+      },
+    ];
+  }
+
+  tabItems() {
+    const { tab: tabId, space, pane: optPane, terminal: optTerm } = this.options;
+    const allPanes = panes();
+    const tabPanes = allPanes.filter(p => p.tab === tabId);
+    const lead = (optPane ? tabPanes.find(p => p.pane === optPane) : null)
+      ?? tabPanes.find(p => p.program?.agent)
+      ?? tabPanes[0]
+      ?? null;
+    const terminal = optTerm || lead?.terminal || null;
+    const agent = terminal ? agents().find(a => a.address === terminal) : null;
+    const term = terminal ? terminals().find(t => t.address === terminal) : null;
+    const pinned = Boolean(agent?.pinned || term?.labels?.["herdr.pinned"]);
+    const singlePane = tabPanes.length === 1;
+    const hasManualPane = Boolean(lead?.name?.trim());
+    const close = () => closeOverlay(props().overlay);
+
+    return [
+      {
+        label: "Rename",
+        icon: "square-pen",
+        hint: this.shortcutHint("tab.rename"),
+        action: () => {
+          close();
+          if (singlePane && lead?.pane && hasManualPane) run("pane.rename", { pane: lead.pane });
+          else run("tab.rename", { id: tabId });
+        },
+      },
+      ...(agent && terminal ? [{
+        label: pinned ? "Unpin" : "Pin to top",
+        icon: pinned ? "pin-off" : "pin",
+        action: () => {
+          close();
+          run("terminal.pin", { terminal, pinned: !pinned });
+        },
+      }] : []),
+      ...(terminal ? [{
+        label: "Details",
+        icon: "file-text",
+        action: () => {
+          close();
+          openDetailsDialog({ terminal, pane: lead?.pane ?? null, tab: tabId, space });
+        },
+      }] : []),
+      {
+        label: "New tab",
+        icon: "plus",
+        hint: this.shortcutHint("tab.new"),
+        action: () => {
+          close();
+          run("tab.new", { space });
+        },
+      },
+      {
+        label: "Close",
+        icon: "x",
+        hint: this.shortcutHint("tab.close"),
+        separated: true,
+        action: () => {
+          close();
+          run("tab.close", { id: tabId });
+        },
+      },
+    ];
+  }
+
   chooseColor(token) {
     const id = this.options.space;
     if (spaces().some(s => s.id === id)) setShared("space.colors", { ...(shared("space.colors") ?? {}), [id]: token });
     closeOverlay(props().overlay);
   }
 
+  menuItems() {
+    switch (this.options.menu) {
+      case "space": return this.spaceItems();
+      case "agent": return this.agentItems();
+      case "helper": return this.helperItems();
+      case "tab": return this.tabItems();
+      default: return this.machines();
+    }
+  }
+
   render(t) {
     const m = sidebarMetrics();
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.menuItems();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(m.base)
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))

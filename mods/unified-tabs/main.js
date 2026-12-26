@@ -34,8 +34,8 @@ function label(tab, lead, termsByAddr, sessionCache) {
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
   if (!lead?.program?.agent) return base;
-  if (tab.named && tab.name !== prog) return tab.name;
   if (lead.name?.trim()) return lead.name.trim();
+  if (tab.named && tab.name !== prog) return tab.name;
   const term = lead.terminal ? termsByAddr.get(lead.terminal) : null;
   const sid = term?.labels?.["herdr.session_id"]?.trim() || "";
   const sessionTitle = term?.labels?.["herdr.session_title"]?.trim()
@@ -328,7 +328,15 @@ export default class Tabs extends View {
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
           else run("tab.select", { id: c.id });
         })
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          openOverlay({
+            mod: "unified-side",
+            kind: "popup",
+            width: 216,
+            props: { menu: "tab", tab: c.id, space: space.id, pane: lead?.pane ?? null, terminal: lead?.terminal ?? null },
+          });
+        })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(220).truncate().child(name))

@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
+import { agents, terminals, panes, focused, spaces, hc, openOverlay, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
 import { RAIL, railFlyoutAt } from "./sidebar.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -486,6 +486,16 @@ export class AgentList {
         run("pane.focus", { pane: a.pane });
         onActivate?.();
       })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        onActivate?.();
+        openOverlay({
+          mod: "unified-side",
+          kind: "popup",
+          width: 216,
+          props: { menu: "agent", terminal: a.address, pane: a.pane, tab: a.tab, space: a.space },
+        });
+      })
       .when(lines.length > 0, el => el.children(treeConnectors(lines, rowH, t)))
       .when(Boolean(pic), el => el.child(div().id(`${prefix}-icon-${a.address}`).flex_none().child(pic)
         .when(!showSpace && members.length > 0 && !forced, iconEl => iconEl.on_click(toggle))))
@@ -536,6 +546,16 @@ export class AgentList {
       .on_click(() => {
         run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
         onActivate?.();
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        onActivate?.();
+        openOverlay({
+          mod: "unified-side",
+          kind: "popup",
+          width: 216,
+          props: { menu: "helper", terminal: k.address },
+        });
       })
       .children(treeConnectors(fullLines, m.helperRowH, t))
       .when(Boolean(pic), el => el.child(pic))
@@ -621,6 +641,15 @@ export class AgentList {
           .when(!a.focused, el => el.hover(s => s.bg(t.hover)))
           .tooltip([tag, a.space_name, detail].filter(Boolean).join(" · "))
           .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            openOverlay({
+              mod: "unified-side",
+              kind: "popup",
+              width: 216,
+              props: { menu: "agent", terminal: a.address, pane: a.pane, tab: a.tab, space: a.space },
+            });
+          })
           .child(appIcon(a.program, RAIL.icon, t) ?? div().text_size(11).text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
           .when(Boolean(a.pinned), el => el.child(div().absolute().top(3).left(3).size(5).rounded_full().bg(t.accent)))
           .when(Boolean(badge), el => el.child(badge)),
