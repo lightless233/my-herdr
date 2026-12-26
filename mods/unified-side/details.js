@@ -3,8 +3,8 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, closeOverlay, exec, panes, props, settings, shared, spaces, terminals } from "herdr";
 import { icon } from "./menus.js";
 
-const SAFE_SID = /^[A-Za-z0-9._-]{4,128}$/;
-const SAFE_PID = /^[0-9]{1,10}$/;
+export const SAFE_SID = /^[A-Za-z0-9._-]{4,128}$/;
+export const SAFE_PID = /^[0-9]{1,10}$/;
 
 const PROBE_SCRIPT = String.raw`
 app="$1"
@@ -196,7 +196,7 @@ if [ -n "$pids" ]; then
       [ -L "$fd" ] || continue
       target=$(readlink "$fd" 2>/dev/null || true)
       case "$target" in
-        *.gemini/antigravity-cli/conversations/*.db|*.gemini/antigravity-cli/brain/*|*.claude/projects/*.jsonl|*.codex/sessions/*.jsonl|*.codex/sessions/*.jsonl.zst|*.pi/agent/sessions/*.jsonl|*.omp/agent/sessions/*.jsonl|*/opencode/opencode.db)
+        *.gemini/antigravity-cli/presence/*.lock|*.gemini/antigravity-cli/conversations/*.db|*.gemini/antigravity-cli/brain/*|*.claude/projects/*.jsonl|*.codex/sessions/*.jsonl|*.codex/sessions/*.jsonl.zst|*.pi/agent/sessions/*.jsonl|*.omp/agent/sessions/*.jsonl|*/opencode/opencode.db)
           fd_paths="$fd_paths
 $target"
           if [ -z "$proc_sid" ]; then
@@ -252,13 +252,13 @@ if [ -n "$fd_paths" ]; then
 fi
 `;
 
-function sessionIdFromArgv(argv) {
+export function sessionIdFromArgv(argv) {
   if (!Array.isArray(argv)) return "";
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i] ?? "");
-    const eq = arg.match(/^--(?:conversation|session-id|session|resume)=(.+)$/);
+    const eq = arg.match(/^(?:--(?:conversation|session-id|session|resume)|-r)=(.+)$/);
     if (eq && SAFE_SID.test(eq[1].trim())) return eq[1].trim();
-    if (/^--(?:conversation|session-id|session|resume)$/.test(arg)) {
+    if (/^(?:--(?:conversation|session-id|session|resume)|-r)$/.test(arg)) {
       const next = String(argv[i + 1] ?? "").trim();
       if (next && !next.startsWith("-") && SAFE_SID.test(next)) return next;
     }
@@ -266,7 +266,7 @@ function sessionIdFromArgv(argv) {
   return "";
 }
 
-function appKeyFor(agent, pane, term) {
+export function appKeyFor(agent, pane, term) {
   const raw = (agent?.program?.key || pane?.program?.key || term?.program?.key || agent?.app || term?.report?.app || term?.foreground?.name || "").toLowerCase();
   if (raw.includes("antigravity") || raw === "agy") return "antigravity";
   if (raw.includes("claude")) return "claude";
@@ -277,7 +277,7 @@ function appKeyFor(agent, pane, term) {
   return "";
 }
 
-function normalizeAppTag(raw) {
+export function normalizeAppTag(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
   if (s.includes("antigravity") || s === "agy") return "antigravity";

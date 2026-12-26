@@ -3,6 +3,7 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { checking, closeOverlay, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList } from "./agents.js";
 import { AgentDetails } from "./details.js";
+import { ForkRunner } from "./fork.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, markFill, spaceBadge } from "./spaces.js";
 import { RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, sidebarMetrics, rememberWidth, toggleSidebar } from "./sidebar.js";
@@ -19,6 +20,7 @@ export default class UnifiedSide extends View {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     if (options?.details) { this.details = new AgentDetails(options.details, cx); return; }
+    if (options?.fork) { this.fork = new ForkRunner(options.fork, cx); return; }
     const persist = !checking();
     if (options?.flyout) {
       this.flyout = options;
@@ -274,6 +276,7 @@ export default class UnifiedSide extends View {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     if (this.details) return this.details.render(t);
+    if (this.fork) return this.fork.render(t);
     const m = sidebarMetrics();
     if (this.flyout) return this.renderFlyout(t, m);
     const root = layout();
