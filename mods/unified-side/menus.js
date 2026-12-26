@@ -3,6 +3,7 @@ import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, terminals, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 import { canForkTarget, openForkRunner } from "./fork.js";
+import { openForkTree } from "./tree.js";
 import { sidebarMetrics } from "./sidebar.js";
 
 export function formatShortcut(keys, mac) {
@@ -184,14 +185,24 @@ export class SidebarMenu {
           run("terminal.pin", { terminal, pinned: !pinned });
         },
       }] : []),
-      ...(canForkTarget({ agent, pane: paneObj, term }) ? [{
-        label: "Fork",
-        icon: "git-branch",
-        action: () => {
-          close();
-          openForkRunner({ terminal, pane, tab: tabId, space });
+      ...(canForkTarget({ agent, pane: paneObj, term }) ? [
+        {
+          label: "Fork",
+          icon: "git-branch",
+          action: () => {
+            close();
+            openForkRunner({ terminal, pane, tab: tabId, space });
+          },
         },
-      }] : []),
+        {
+          label: "Show Fork Tree",
+          icon: "branch",
+          action: () => {
+            close();
+            openForkTree({ terminal, pane, tab: tabId, space });
+          },
+        },
+      ] : []),
       {
         label: "Details",
         icon: "file-text",
@@ -290,14 +301,24 @@ export class SidebarMenu {
           run("terminal.pin", { terminal, pinned: !pinned });
         },
       }] : []),
-      ...(canForkTarget({ agent, pane: lead, term }) ? [{
-        label: "Fork",
-        icon: "git-branch",
-        action: () => {
-          close();
-          openForkRunner({ terminal, pane: lead?.pane ?? null, tab: tabId, space });
+      ...(canForkTarget({ agent, pane: lead, term }) ? [
+        {
+          label: "Fork",
+          icon: "git-branch",
+          action: () => {
+            close();
+            openForkRunner({ terminal, pane: lead?.pane ?? null, tab: tabId, space });
+          },
         },
-      }] : []),
+        {
+          label: "Show Fork Tree",
+          icon: "branch",
+          action: () => {
+            close();
+            openForkTree({ terminal, pane: lead?.pane ?? null, tab: tabId, space });
+          },
+        },
+      ] : []),
       ...(terminal ? [{
         label: "Details",
         icon: "file-text",

@@ -3,7 +3,8 @@ import { h_flex } from "gpui-base";
 import { agents, checking, closeOverlay, exec, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals } from "herdr";
 import { SAFE_PID, SAFE_SID, appKeyFor, normalizeAppTag, sessionIdFromArgv } from "./details.js";
 
-const FORK_STORE_KEY = "agent.forks";
+export const FORK_STORE_KEY = "agent.forks";
+export const SAFE_MSG_ID = /^step-[0-9]{1,8}$/;
 const MAX_FORK_EDGES = 500;
 
 const AGY_STRIP_VALUE_FLAGS = new Set([
@@ -32,6 +33,7 @@ label_sid="$3"
 label_app="$4"
 fgpid="$5"
 fork_cwd="$6"
+fork_msg_id="$7"
 
 resolve_bin() {
   cand="$1"
@@ -136,14 +138,40 @@ if [ -z "$fork_cwd" ] || [ ! -d "$fork_cwd" ]; then
   fork_cwd="$HOME"
 fi
 
-python3 - "$agy_exec" "$parent_sid" "$fork_cwd" <<'PY'
-import json, select, subprocess, sys, time
+python3 - "$agy_exec" "$parent_sid" "$fork_cwd" "$fork_msg_id" <<'PY'
+import json, os, re, select, subprocess, sys, time
 
-agy_exec, parent_sid, fork_cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+agy_exec, parent_sid, fork_cwd, fork_msg_id = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 def emit_err(code, msg):
     clean = str(msg).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
     print(f"ERR\t{code}\t{clean[:300]}")
+
+def latest_completed_step_id(sid):
+    path = os.path.expanduser(f"~/.gemini/antigravity-cli/brain/{sid}/.system_generated/logs/transcript.jsonl")
+    if not os.path.isfile(path):
+        return ""
+    last = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    row.get("type") == "PLANNER_RESPONSE"
+                    and not row.get("tool_calls")
+                    and isinstance(row.get("content"), str)
+                    and row["content"].strip()
+                    and isinstance(row.get("step_index"), int)
+                ):
+                    last = row["step_index"]
+    except Exception:
+        return ""
+    return f"step-{last}" if last is not None else ""
 
 def rpc_call(proc, req_id, method, params, timeout):
     msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
@@ -171,6 +199,12 @@ def rpc_call(proc, req_id, method, params, timeout):
         if data.get("id") == req_id:
             return data
 
+if fork_msg_id and not re.match(r"^step-[0-9]{1,8}$", fork_msg_id):
+    emit_err("BAD_MSG_ID", f"Invalid fork messageId: {fork_msg_id}")
+    sys.exit(0)
+
+recorded_msg_id = fork_msg_id or latest_completed_step_id(parent_sid)
+
 proc = None
 try:
     proc = subprocess.Popen(
@@ -192,11 +226,15 @@ try:
         emit_err("ACP_INIT", err.get("message") or json.dumps(err))
         sys.exit(0)
 
-    fork_res = rpc_call(proc, 2, "session/fork", {
+    fork_params = {
         "sessionId": parent_sid,
         "cwd": fork_cwd,
         "mcpServers": [],
-    }, 20.0)
+    }
+    if fork_msg_id:
+        fork_params["_meta"] = {"jetbrains": {"air": {"fork": {"messageId": fork_msg_id}}}}
+
+    fork_res = rpc_call(proc, 2, "session/fork", fork_params, 20.0)
     if "error" in fork_res:
         err = fork_res["error"] or {}
         emit_err("ACP_FORK", err.get("message") or json.dumps(err))
@@ -207,7 +245,7 @@ try:
         emit_err("NO_RESULT", "ACP session/fork returned no sessionId")
         sys.exit(0)
 
-    print(f"OK\t{parent_sid}\t{new_sid.strip()}")
+    print(f"OK\t{parent_sid}\t{new_sid.strip()}\t{recorded_msg_id}")
 except Exception as exc:
     emit_err("EXEC", exc)
 finally:
@@ -252,13 +290,13 @@ export function agyBinaryFromTerm(term) {
   return "agy";
 }
 
-export function buildAgyForkArgv(term, newSessionId) {
+export function extractAgyLaunchSpec(term) {
   const argv = sourceArgv(term).map(x => String(x ?? ""));
   const agyIdx = argv.findIndex(tok => basename(tok) === "agy");
-  if (agyIdx < 0) return ["agy", "--conversation", newSessionId];
+  if (agyIdx < 0) return { prefix: ["agy"], flags: [] };
 
   const prefix = argv.slice(0, agyIdx + 1);
-  const kept = [];
+  const flags = [];
   for (let i = agyIdx + 1; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--" || !arg.startsWith("-")) break;
@@ -274,25 +312,35 @@ export function buildAgyForkArgv(term, newSessionId) {
 
     if (AGY_KEEP_VALUE_FLAGS.has(flag)) {
       if (hasInline) {
-        kept.push(arg);
+        flags.push(arg);
       } else if (i + 1 < argv.length) {
-        kept.push(flag, argv[++i]);
+        flags.push(flag, argv[++i]);
       }
       continue;
     }
     if (AGY_KEEP_BOOL_FLAGS.has(flag)) {
-      kept.push(arg);
+      flags.push(arg);
     }
   }
-  return [...prefix, ...kept, "--conversation", newSessionId];
+  return { prefix, flags };
+}
+
+export function buildAgyForkArgv(term, newSessionId) {
+  const { prefix, flags } = extractAgyLaunchSpec(term);
+  return [...prefix, ...flags, "--conversation", newSessionId];
+}
+
+export function readForkStore() {
+  const raw = shared(FORK_STORE_KEY);
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && raw.edges && typeof raw.edges === "object") {
+    return { version: raw.version ?? 1, edges: raw.edges };
+  }
+  return { version: 1, edges: {} };
 }
 
 export function recordForkEdge(edge) {
   if (!edge?.childId || !edge?.parentId) return;
-  const raw = shared(FORK_STORE_KEY);
-  const prevEdges = raw && typeof raw === "object" && !Array.isArray(raw) && raw.edges && typeof raw.edges === "object"
-    ? { ...raw.edges }
-    : {};
+  const prevEdges = { ...readForkStore().edges };
   prevEdges[edge.childId] = {
     parentId: edge.parentId,
     harness: edge.harness || "antigravity",
@@ -302,6 +350,8 @@ export function recordForkEdge(edge) {
     forkedAt: edge.forkedAt ?? Date.now(),
     sourceTitle: edge.sourceTitle || "",
     forkMessageId: edge.forkMessageId ?? null,
+    ...(Array.isArray(edge.launchPrefix) && edge.launchPrefix.length ? { launchPrefix: edge.launchPrefix } : {}),
+    ...(Array.isArray(edge.launchFlags) && edge.launchFlags.length ? { launchFlags: edge.launchFlags } : {}),
   };
   const keys = Object.keys(prevEdges);
   if (keys.length > MAX_FORK_EDGES) {
@@ -309,6 +359,81 @@ export function recordForkEdge(edge) {
     for (const old of keys.slice(0, keys.length - MAX_FORK_EDGES)) delete prevEdges[old];
   }
   setShared(FORK_STORE_KEY, { version: 1, edges: prevEdges });
+}
+
+export async function runAgyFork({
+  agyBin = "agy",
+  argvSid = "",
+  labelSid = "",
+  labelApp = "",
+  fgPid = "",
+  cwd = "",
+  machine = null,
+  forkMessageId = "",
+}) {
+  const safeArgvSid = SAFE_SID.test(argvSid) ? argvSid : "";
+  const safeLabelSid = SAFE_SID.test(labelSid) ? labelSid : "";
+  const safeFgPid = SAFE_PID.test(fgPid) ? fgPid : "";
+  const safeMsgId = forkMessageId && SAFE_MSG_ID.test(forkMessageId) ? forkMessageId : "";
+  if (forkMessageId && !safeMsgId) {
+    throw new Error(`Invalid fork messageId: ${forkMessageId}`);
+  }
+
+  const res = await exec(
+    "sh",
+    ["-c", AGY_FORK_SCRIPT, "_", agyBin || "agy", safeArgvSid, safeLabelSid, labelApp || "", safeFgPid, cwd || "", safeMsgId],
+    { on: machine, cwd: cwd || undefined, timeout: 28000 },
+  );
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
+  }
+
+  let parentSid = "";
+  let childSid = "";
+  let recordedMsgId = "";
+  let errMsg = "";
+  for (const line of (res.stdout || "").split(/\r?\n/)) {
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts[0] === "OK" && parts[1] && parts[2]) {
+      parentSid = parts[1].trim();
+      childSid = parts[2].trim();
+      recordedMsgId = (parts[3] ?? "").trim();
+      break;
+    }
+    if (parts[0] === "ERR") {
+      errMsg = parts.slice(2).join("\t").trim() || parts[1] || "Fork failed";
+      break;
+    }
+  }
+  if (errMsg) throw new Error(errMsg);
+  if (!SAFE_SID.test(childSid)) {
+    throw new Error("Invalid forked session ID returned by agy acp.");
+  }
+  return {
+    parentSid,
+    childSid,
+    forkMessageId: SAFE_MSG_ID.test(recordedMsgId) ? recordedMsgId : (safeMsgId || null),
+  };
+}
+
+export function launchAgyConversation({ sessionId, spaceId = null, cwd = "", launchSpec = null }) {
+  const prefix = Array.isArray(launchSpec?.prefix) && launchSpec.prefix.length ? launchSpec.prefix : ["agy"];
+  const flags = Array.isArray(launchSpec?.flags) ? launchSpec.flags : [];
+  const argv = [...prefix, ...flags, "--conversation", sessionId];
+  const allSpaces = spaces();
+  const targetSpace = spaceId && allSpaces.some(s => s.id === spaceId)
+    ? spaceId
+    : (allSpaces.find(s => s.active)?.id ?? null);
+  const activeSpace = allSpaces.find(s => s.active);
+  if (targetSpace && activeSpace?.id !== targetSpace) {
+    run("space.select", { id: targetSpace });
+  }
+  run("tab.new", {
+    ...(targetSpace ? { space: targetSpace } : {}),
+    ...(cwd ? { folder: cwd } : {}),
+    argv,
+  });
 }
 
 export function openForkRunner(target) {
@@ -378,20 +503,18 @@ export class ForkRunner {
     const { termAddr, term, agent, pane, space } = this.snapshot();
     const appKey = appKeyFor(agent, pane, term);
     if (!canForkApp(appKey)) {
-      cx.timer.after(0, () => this.fail(`Fork is currently supported for Antigravity (agy) only.`));
+      cx.timer.after(0, () => this.fail("Fork is currently supported for Antigravity (agy) only."));
       return;
     }
 
-    const argvSidRaw = sessionIdFromArgv(term?.foreground?.argv) || sessionIdFromArgv(term?.argv);
-    const argvSid = SAFE_SID.test(argvSidRaw) ? argvSidRaw : "";
-    const labelSidRaw = term?.labels?.["herdr.session_id"]?.trim() || "";
-    const labelSid = SAFE_SID.test(labelSidRaw) ? labelSidRaw : "";
+    const argvSid = sessionIdFromArgv(term?.foreground?.argv) || sessionIdFromArgv(term?.argv);
+    const labelSid = term?.labels?.["herdr.session_id"]?.trim() || "";
     const labelApp = normalizeAppTag(term?.labels?.["herdr.session_app"]);
-    const fgPidRaw = term?.foreground?.pid ? String(term.foreground.pid) : "";
-    const fgPid = SAFE_PID.test(fgPidRaw) ? fgPidRaw : "";
+    const fgPid = term?.foreground?.pid ? String(term.foreground.pid) : "";
     const cwd = term?.foreground?.cwd || pane?.cwd || space?.folder || term?.cwd || "";
     const machine = space?.machine ?? (termAddr?.includes("/") ? termAddr.split("/")[0] : null);
     const agyBin = agyBinaryFromTerm(term);
+    const launchSpec = extractAgyLaunchSpec(term);
     const sourceTitle = term?.labels?.["herdr.session_title"]?.trim()
       || term?.report?.title?.trim()
       || pane?.name?.trim()
@@ -400,61 +523,35 @@ export class ForkRunner {
 
     cx.spawn(async () => {
       try {
-        const res = await exec(
-          "sh",
-          ["-c", AGY_FORK_SCRIPT, "_", agyBin, argvSid, labelSid, labelApp, fgPid, cwd],
-          { on: machine, cwd: cwd || undefined, timeout: 28000 },
-        );
+        const result = await runAgyFork({
+          agyBin,
+          argvSid,
+          labelSid,
+          labelApp,
+          fgPid,
+          cwd,
+          machine,
+        });
         if (this.cancelled) return;
-        if (res.code !== 0) {
-          this.fail((res.stderr || res.stdout || `exit ${res.code}`).trim());
-          return;
-        }
-        let parentSid = "";
-        let childSid = "";
-        let errMsg = "";
-        for (const line of (res.stdout || "").split(/\r?\n/)) {
-          if (!line) continue;
-          const parts = line.split("\t");
-          if (parts[0] === "OK" && parts[1] && parts[2]) {
-            parentSid = parts[1].trim();
-            childSid = parts[2].trim();
-            break;
-          }
-          if (parts[0] === "ERR") {
-            errMsg = parts.slice(2).join("\t").trim() || parts[1] || "Fork failed";
-            break;
-          }
-        }
-        if (errMsg) {
-          this.fail(errMsg);
-          return;
-        }
-        if (!SAFE_SID.test(childSid)) {
-          this.fail("Invalid forked session ID returned by agy acp.");
-          return;
-        }
 
         recordForkEdge({
-          parentId: parentSid,
-          childId: childSid,
+          parentId: result.parentSid,
+          childId: result.childSid,
           harness: "antigravity",
           cwd,
           machine,
           space: space?.id ?? null,
           sourceTitle,
-          forkMessageId: null,
+          forkMessageId: result.forkMessageId,
+          launchPrefix: launchSpec.prefix,
+          launchFlags: launchSpec.flags,
         });
 
-        const argv = buildAgyForkArgv(term, childSid);
-        const activeSpace = spaces().find(s => s.active);
-        if (space?.id && activeSpace?.id !== space.id) {
-          run("space.select", { id: space.id });
-        }
-        run("tab.new", {
-          ...(space?.id ? { space: space.id } : {}),
-          ...(cwd ? { folder: cwd } : {}),
-          argv,
+        launchAgyConversation({
+          sessionId: result.childSid,
+          spaceId: space?.id ?? null,
+          cwd,
+          launchSpec,
         });
         this.closeSelf();
       } catch (e) {
