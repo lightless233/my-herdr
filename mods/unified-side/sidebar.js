@@ -1,0 +1,82 @@
+import { layout, layoutOptions, run, setShared, shared, window } from "herdr";
+
+export const SIDEBAR = { id: "sidebar" };
+export const DEFAULT_SIDEBAR_WIDTH = 280;
+export const expanded = width => typeof width === "number" && width >= 160;
+export const railWidth = () => window()?.platform === "macos" ? 76 : 44;
+export const sidebarMode = () => layoutOptions().sidebar_button === "hide" ? "hide" : "rail";
+export const sidebarWidthKey = (name = shared("layout")) => JSON.stringify(["sidebar.width", name]);
+export const resizeSidebar = px => run("layout.resize", { ...SIDEBAR, px });
+
+export function sidebarMetrics() {
+  const raw = Number(layoutOptions().sidebar_font_size);
+  const base = Number.isFinite(raw) && raw >= 10 && raw <= 18 ? raw : 13;
+  const scale = base / 13;
+  const px = (n, min = 1) => Math.max(min, Math.round(n * scale));
+  const fs = (n, min = 8.5) => Math.max(min, Math.round(n * scale * 2) / 2);
+  return {
+    base,
+    scale,
+    sub: fs(11.5, 9.5),
+    search: fs(12.5, 10),
+    badge: fs(10.5, 9),
+    hint: fs(11, 9),
+    tiny: fs(10, 8.5),
+    rowH: px(30, 24),
+    treeRowH: px(28, 22),
+    subRowH: px(27, 22),
+    helperRowH: px(24, 20),
+    headH: px(28, 22),
+    searchH: px(28, 24),
+    icon: px(15, 12),
+    subIcon: px(14, 11),
+    smIcon: px(12, 10),
+    chevron: px(11, 9),
+    dot: px(9, 7),
+    letterBox: px(18, 15),
+  };
+}
+// A hidden sidebar leaves the sheet at the window's edge, so a margin takes its place.
+// Both changes go out together: one resize for the terminals, not two.
+const MARGIN = { id: "sheet-left-margin" };
+export const hideSidebar = () => { run("layout.hide", SIDEBAR); run("layout.show", MARGIN); };
+export const showSidebar = () => { run("layout.show", SIDEBAR); run("layout.hide", MARGIN); };
+
+export function rememberWidth(root, sidebar) {
+  if (!sidebar || (!sidebar.hidden && expanded(sidebar.size?.px))) return;
+  const key = sidebarWidthKey();
+  if (expanded(shared(key))) return;
+  const source = root?.cloned_from?.name;
+  const inherited = [
+    sidebar.size?.px,
+    source ? shared(sidebarWidthKey(source)) : null,
+    shared("sidebar.width"),
+  ].find(expanded);
+  if (inherited !== undefined) setShared(key, inherited);
+}
+
+export function findNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function toggleSidebar() {
+  const root = layout();
+  const sidebar = findNode(root, SIDEBAR.id);
+  if (!sidebar) return;
+  const width = sidebar.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+  if (sidebar.hidden || !expanded(width)) {
+    rememberWidth(root, sidebar);
+    const remembered = shared(sidebarWidthKey());
+    resizeSidebar(expanded(width) ? width : expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    if (sidebar.hidden) showSidebar();
+    return;
+  }
+  setShared(sidebarWidthKey(), width);
+  if (sidebarMode() === "hide") hideSidebar();
+  else resizeSidebar(railWidth());
+}
