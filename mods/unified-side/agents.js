@@ -1,9 +1,70 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
+import { RAIL, railFlyoutAt } from "./sidebar.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 export const urgency = status => rank[status] ?? 0;
+
+function hexLuminance(hex) {
+  if (typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) return 0;
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function summarizeSpaceAgents(items) {
+  const list = items ?? [];
+  let top = null;
+  let blockedCount = 0;
+  for (const item of list) {
+    if (urgency(item.state) > urgency(top)) top = item.state;
+    if (item.state === "blocked") blockedCount++;
+  }
+  return { count: list.length, top, blockedCount };
+}
+
+export function railStatusBadge(t, status, { blockedCount = 1, ringBg = t.chrome } = {}) {
+  if (!status || status === "idle") return null;
+  if (status === "blocked") {
+    const label = blockedCount > 1 ? String(blockedCount) : "!";
+    const ink = hexLuminance(t.blocked) > 0.34 ? "#1b1b1b" : "#ffffff";
+    return h_flex()
+      .absolute().right(1).bottom(1)
+      .min_w(RAIL.badgeSize).h(RAIL.badgeSize)
+      .when(label.length > 1, el => el.px(2))
+      .items_center().justify_center().rounded_full()
+      .bg(t.blocked).border(1.5).border_color(ringBg)
+      .text_size(RAIL.badgeFont).font_bold().text_color(ink)
+      .child(label);
+  }
+  if (status === "working") {
+    return h_flex()
+      .absolute().right(1).bottom(1)
+      .size(RAIL.spinSize + 1).items_center().justify_center().rounded_full()
+      .bg(ringBg)
+      .child(svg("mods/workspace-chrome/spinner.svg").size(RAIL.spinSize).text_color(t.working).spin(900));
+  }
+  if (status === "done") {
+    return div()
+      .absolute().right(1).bottom(1)
+      .size(RAIL.dotSize).rounded_full()
+      .bg(t.done).border(1.5).border_color(ringBg);
+  }
+  return null;
+}
+
+export function railCountBadge(t, count, ringBg = t.chrome) {
+  if (count < 2) return null;
+  return h_flex()
+    .absolute().top(1).right(1)
+    .min_w(RAIL.countH).h(RAIL.countH).px(2)
+    .items_center().justify_center().rounded(3)
+    .bg(ringBg === t.selected ? t.hover : t.selected)
+    .border(1).border_color(ringBg)
+    .text_size(RAIL.countFont).font_bold().text_color(t.muted)
+    .child(String(count));
+}
 
 // Keep the same title rules as the shipped Agents list, enhanced with session title resolution.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -374,7 +435,16 @@ export class AgentList {
   }
 
   agentRow(t, a, labelInfo, members, now, m, opts) {
-    const { prefix = "agent", lines = [], baseIndent = 0, showSpace = false, folded = false, forced = false } = opts;
+    const {
+      prefix = "agent",
+      lines = [],
+      baseIndent = 0,
+      rootIndent = null,
+      showSpace = false,
+      folded = false,
+      forced = false,
+      onActivate = null,
+    } = opts;
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -389,9 +459,9 @@ export class AgentList {
       ? a.space_name || label
       : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
-    const rowH = showSpace ? m.subRowH : m.subRowH;
+    const rowH = m.subRowH;
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
-    const treeIndent = 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
+    const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
 
     return h_flex()
       .id(`${prefix}-${a.address}`)
@@ -412,7 +482,10 @@ export class AgentList {
         else if (this.hovered === hoverKey) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => {
+        run("pane.focus", { pane: a.pane });
+        onActivate?.();
+      })
       .when(lines.length > 0, el => el.children(treeConnectors(lines, rowH, t)))
       .when(Boolean(pic), el => el.child(div().id(`${prefix}-icon-${a.address}`).flex_none().child(pic)
         .when(!showSpace && members.length > 0 && !forced, iconEl => iconEl.on_click(toggle))))
@@ -442,12 +515,12 @@ export class AgentList {
       .child(mark(t, showSpace ? (a.status === "blocked" ? "blocked" : a.status) : a.status, false, m));
   }
 
-  helperRow(t, parent, kid, shown, listed, leadLines, baseIndent, m) {
+  helperRow(t, parent, kid, shown, listed, leadLines, baseIndent, m, rootIndent = null, onActivate = null) {
     const { terminal: k, status, lines } = kid;
     const pic = appIcon(k.program, Math.max(11, m.subIcon - 1), t);
     const fullLines = [...leadLines, ...lines];
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
-    const treeIndent = 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
+    const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     return h_flex()
       .id(`helper-${parent}-${k.address}`)
       .h(m.helperRowH)
@@ -460,13 +533,27 @@ export class AgentList {
       .when(k.address === shown, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover))
       .cursor_pointer()
-      .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
+      .on_click(() => {
+        run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
+        onActivate?.();
+      })
       .children(treeConnectors(fullLines, m.helperRowH, t))
       .when(Boolean(pic), el => el.child(pic))
       .child(div().flex_1().min_w(0).truncate().text_size(m.sub)
         .text_color(k.address === shown ? t.foreground : t.muted)
         .child(k.name || k.template || k.program?.name || k.address))
       .child(mark(t, status, false, m));
+  }
+
+  spotlightRows(t, data, m, onActivate = null) {
+    return data.spotlight.map(({ agent: a, state }) => {
+      const displayAgent = state === "blocked" && a.status !== "blocked" ? { ...a, status: "blocked" } : a;
+      return this.agentRow(t, displayAgent, data.titles.get(a.address), data.helpers.get(a.address) ?? [], data.now, m, {
+        prefix: "spotlight",
+        showSpace: true,
+        onActivate,
+      });
+    });
   }
 
   spotlightSection(t, data, m) {
@@ -476,13 +563,6 @@ export class AgentList {
     const title = hasBlocked && hasPinned ? "Attention & Pinned"
       : hasBlocked ? "Needs you"
       : "Pinned";
-    const rows = data.spotlight.map(({ agent: a, state }) => {
-      const displayAgent = state === "blocked" && a.status !== "blocked" ? { ...a, status: "blocked" } : a;
-      return this.agentRow(t, displayAgent, data.titles.get(a.address), data.helpers.get(a.address) ?? [], data.now, m, {
-        prefix: "spotlight",
-        showSpace: true,
-      });
-    });
     return [
       v_flex()
         .id("unified-spotlight")
@@ -495,12 +575,13 @@ export class AgentList {
           .text_color(hasBlocked ? t.blocked : t.dim)
           .child(title)
           .child(div().text_color(t.dim).opacity(0.8).child(String(data.spotlight.length))))
-        .children(rows),
+        .children(this.spotlightRows(t, data, m)),
     ];
   }
 
-  treeRowsForItems(t, items, data, m, baseIndent = 0) {
+  treeRowsForItems(t, items, data, m, baseIndent = 0, opts = {}) {
     if (!items?.length) return [];
+    const { onActivate = null, rootIndent = null } = opts;
     const choices = helperChoices();
     return items.flatMap(({ agent: a }, idx) => {
       const last = idx === items.length - 1;
@@ -511,23 +592,79 @@ export class AgentList {
         prefix: "agent",
         lines: [last ? "└" : "├"],
         baseIndent,
+        rootIndent,
         showSpace: false,
         folded,
         forced,
+        onActivate,
       });
       if (folded || !kids.length) return [row];
       const lead = [last ? "" : "│"];
-      return [row, ...kids.map(k => this.helperRow(t, a.address, k, data.shown, data.listed, lead, baseIndent, m))];
+      return [row, ...kids.map(k => this.helperRow(t, a.address, k, data.shown, data.listed, lead, baseIndent, m, rootIndent, onActivate))];
     });
   }
 
-  railRows(t, data, m) {
-    return data.ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(
-      h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
-        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, m.icon, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-        .child(mark(t, a.status, true, m)),
-    ));
+  railSpotlight(t, data, onOpenSpotlight) {
+    if (!data.spotlight.length) return [];
+    const shown = data.spotlight.slice(0, RAIL.maxSpotlight);
+    const overflow = data.spotlight.length - shown.length;
+    const cells = shown.map(({ agent: a, state }, i) => {
+      const detail = data.titles.get(a.address)?.detail;
+      const ringBg = a.focused ? t.selected : t.chrome;
+      const badge = railStatusBadge(t, state, { ringBg });
+      const tag = state === "blocked" ? "Needs you" : "Pinned";
+      return h_flex().flex_none().justify_center().child(
+        h_flex().id(`rail-spot-${a.address}`).relative()
+          .w(RAIL.cellW).h(RAIL.cellH).rounded(7).flex_none().items_center().justify_center()
+          .cursor_pointer()
+          .when(a.focused, el => el.bg(t.selected))
+          .when(!a.focused, el => el.hover(s => s.bg(t.hover)))
+          .tooltip([tag, a.space_name, detail].filter(Boolean).join(" · "))
+          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .child(appIcon(a.program, RAIL.icon, t) ?? div().text_size(11).text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
+          .when(Boolean(a.pinned), el => el.child(div().absolute().top(3).left(3).size(5).rounded_full().bg(t.accent)))
+          .when(Boolean(badge), el => el.child(badge)),
+      );
+    });
+    if (overflow > 0) {
+      const restHasBlocked = data.spotlight.slice(RAIL.maxSpotlight).some(x => x.state === "blocked");
+      cells.push(h_flex().flex_none().justify_center().child(
+        h_flex().id("rail-spot-more").w(RAIL.cellW).h(26).rounded(7).flex_none()
+          .items_center().justify_center().cursor_pointer()
+          .bg(restHasBlocked ? t.blocked + "26" : t.hover)
+          .text_size(10.5).font_bold()
+          .text_color(restHasBlocked ? t.blocked : t.foreground)
+          .hover(s => s.bg(restHasBlocked ? t.blocked + "38" : t.selected))
+          .tooltip(`View all ${data.spotlight.length} attention & pinned agents`)
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            onOpenSpotlight?.(railFlyoutAt(e));
+          })
+          .child(`+${overflow}`),
+      ));
+    }
+    return cells;
+  }
+
+  railOrphanButton(t, data, onOpenOrphans) {
+    if (!data.orphans.length) return null;
+    const summary = summarizeSpaceAgents(data.orphans);
+    const first = data.orphans[0].agent;
+    const badge = railStatusBadge(t, summary.top, { blockedCount: summary.blockedCount, ringBg: t.chrome });
+    const countBadge = railCountBadge(t, summary.count, t.chrome);
+    return h_flex().flex_none().justify_center().child(
+      h_flex().id("rail-orphans").relative()
+        .w(RAIL.cellW).h(RAIL.cellH).rounded(7).flex_none().items_center().justify_center()
+        .border(1).border_dashed().border_color(t.border)
+        .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(`Other agents · ${summary.count}`)
+        .on_mouse_down("left", (e, cx) => {
+          cx.stop_propagation();
+          onOpenOrphans?.(railFlyoutAt(e));
+        })
+        .child(appIcon(first.program, RAIL.icon, t) ?? svg("mods/workspace-chrome/server.svg").size(RAIL.icon).text_color(t.muted))
+        .when(Boolean(countBadge), el => el.child(countBadge))
+        .when(Boolean(badge), el => el.child(badge)),
+    );
   }
 }

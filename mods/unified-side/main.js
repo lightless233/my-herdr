@@ -1,17 +1,32 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { checking, closeOverlay, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
-import { SpaceList } from "./spaces.js";
-import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, sidebarMetrics, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { SpaceList, markFill, spaceBadge } from "./spaces.js";
+import { RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, sidebarMetrics, rememberWidth, toggleSidebar } from "./sidebar.js";
+
+function flyoutHeight(rowCount, m, hasFooter = false) {
+  const header = 38;
+  const footer = hasFooter ? 30 : 0;
+  const body = Math.max(1, rowCount) * (m.subRowH + 2) + 14;
+  return Math.max(116, Math.min(480, header + body + footer));
+}
 
 export default class UnifiedSide extends View {
   init(_props, cx) {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
-    this.part = options?.part ?? "unified";
     const persist = !checking();
+    if (options?.flyout) {
+      this.flyout = options;
+      this.agents = new AgentList(cx, persist);
+      this.scroll = ScrollHandle.new();
+      this.focus = cx.focus_handle();
+      this.focus.focus();
+      return;
+    }
+    this.part = options?.part ?? "unified";
     if (this.part === "unified" || this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist);
       this.agents = new AgentList(cx, persist);
@@ -19,9 +34,9 @@ export default class UnifiedSide extends View {
     }
   }
 
-  button(t, id, glyph, label, action, m = null) {
-    const size = m ? Math.max(22, Math.round(26 * m.scale)) : 26;
-    const glyphSize = m?.icon ?? 15;
+  button(t, id, glyph, label, action, m = null, glyphOverride = null) {
+    const size = m ? Math.max(22, Math.round(26 * m.scale)) : RAIL.btnSize;
+    const glyphSize = glyphOverride ?? m?.icon ?? RAIL.icon;
     return h_flex().id(id).size(size).flex_none().items_center().justify_center().rounded(7)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon(glyph, glyphSize));
@@ -50,8 +65,8 @@ export default class UnifiedSide extends View {
     return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width, m)).child(toggle);
   }
 
-  heading(t, title, m) {
-    return h_flex().h(m.headH).flex_none().px(8).items_center().justify_between()
+  heading(t, title, m, narrow = false) {
+    return h_flex().h(narrow ? 28 : m.headH).flex_none().px(8).items_center().justify_between()
       .text_size(m.sub).font_medium().text_color(t.dim).child(title);
   }
 
@@ -61,12 +76,18 @@ export default class UnifiedSide extends View {
     const openMachines = () => openOverlay({ mod: "unified-side", kind: "popup", width: 220, height: 320,
       props: { menu: "machines" } });
     const { app, mode } = updates();
-    const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
-      .relative().when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
-    if (narrow) return h_flex().size_full().items_center().justify_center()
-      .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines).w(22))
-      .child(settings.w(22));
+    const hasUpdate = Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading)));
+    if (narrow) {
+      const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"), null, RAIL.footIcon)
+        .w(RAIL.footBtnW).relative()
+        .when(hasUpdate, el => el.child(div().absolute().top(3).right(2).size(5).rounded_full().bg(t.accent)));
+      return h_flex().size_full().gap(2).items_center().justify_center()
+        .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines, null, RAIL.footIcon).w(RAIL.footBtnW))
+        .child(settings);
+    }
 
+    const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
+      .relative().when(hasUpdate, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
       .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
         .text_size(m.search).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
@@ -91,13 +112,126 @@ export default class UnifiedSide extends View {
       .when(agentData.totalCount > 0, el => el.child(div().text_color(t.dim).opacity(0.75).child(`· ${agentData.totalCount} ${agentData.totalCount === 1 ? "agent" : "agents"}`)));
   }
 
+  openSpaceFlyout(spaceId, at, agentData, m) {
+    const kids = agentData.bySpace.get(spaceId) ?? [];
+    if (!kids.length) return;
+    const helperRows = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
+    openOverlay({
+      mod: "unified-side",
+      kind: "popup",
+      at,
+      width: RAIL.flyoutW,
+      height: flyoutHeight(kids.length + helperRows, m, true),
+      props: { flyout: "space", space: spaceId },
+    });
+  }
+
+  openSpotlightFlyout(at, agentData, m) {
+    if (!agentData.spotlight.length) return;
+    openOverlay({
+      mod: "unified-side",
+      kind: "popup",
+      at,
+      width: RAIL.flyoutW,
+      height: flyoutHeight(agentData.spotlight.length, m, false),
+      props: { flyout: "spotlight" },
+    });
+  }
+
+  openOrphansFlyout(at, agentData, m) {
+    if (!agentData.orphans.length) return;
+    const helperRows = agentData.orphans.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
+    openOverlay({
+      mod: "unified-side",
+      kind: "popup",
+      at,
+      width: RAIL.flyoutW,
+      height: flyoutHeight(agentData.orphans.length + helperRows, m, false),
+      props: { flyout: "orphans" },
+    });
+  }
+
+  renderFlyout(t, m) {
+    const allSpaces = spaces();
+    const agentData = this.agents.prepare(allSpaces);
+    const close = () => {
+      const id = props()?.overlay;
+      if (id) closeOverlay(id);
+    };
+
+    let header = null;
+    let bodyRows = [];
+    let footer = null;
+
+    if (this.flyout.flyout === "space") {
+      const space = allSpaces.find(s => s.id === this.flyout.space);
+      if (!space) {
+        close();
+        return div().size_full();
+      }
+      const colors = shared("space.colors") ?? {};
+      const fill = markFill(t, colors[space.id]);
+      const kids = agentData.bySpace.get(space.id) ?? [];
+      const helperCount = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
+      header = h_flex().h(38).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+        .child(spaceBadge(space, t, fill, { active: true }))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).child(space.name))
+        .when(Boolean(space.machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(space.machine)));
+      bodyRows = kids.length
+        ? this.agents.treeRowsForItems(t, kids, agentData, m, 0, { onActivate: close, rootIndent: 10 })
+        : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No running agents")];
+      const countText = `${kids.length} ${kids.length === 1 ? "agent" : "agents"}${helperCount ? ` · ${helperCount} ${helperCount === 1 ? "helper" : "helpers"}` : ""}`;
+      footer = h_flex().h(30).px(12).flex_none().items_center().justify_between().border_t(1).border_color(t.border)
+        .text_size(m.hint).text_color(t.dim)
+        .child(countText)
+        .child(div().id("flyout-expand-sidebar").text_color(t.accent).font_medium().cursor_pointer()
+          .hover(s => s.text_color(t.foreground))
+          .on_click(() => { close(); toggleSidebar(); })
+          .child("Expand sidebar"));
+    } else if (this.flyout.flyout === "spotlight") {
+      const hasBlocked = agentData.spotlight.some(x => x.state === "blocked");
+      const hasPinned = agentData.spotlight.some(x => x.agent.pinned);
+      const title = hasBlocked && hasPinned ? "Attention & Pinned" : hasBlocked ? "Needs you" : "Pinned";
+      header = h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().text_color(hasBlocked ? t.blocked : t.foreground).child(title))
+        .child(div().text_size(m.sub).text_color(t.dim).child(String(agentData.spotlight.length)));
+      bodyRows = agentData.spotlight.length
+        ? this.agents.spotlightRows(t, agentData, m, close)
+        : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("All clear")];
+    } else {
+      header = h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().text_color(t.foreground).child("Other agents"))
+        .child(div().text_size(m.sub).text_color(t.dim).child(String(agentData.orphans.length)));
+      bodyRows = agentData.orphans.length
+        ? this.agents.treeRowsForItems(t, agentData.orphans, agentData, m, 0, { onActivate: close, rootIndent: 10 })
+        : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No other agents")];
+    }
+
+    return v_flex().id("unified-rail-flyout").track_focus(this.focus)
+      .size_full().min_h(0).bg(t.popover).text_size(m.base)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          close();
+          cx.stop_propagation();
+        }
+      })
+      .when(Boolean(header), el => el.child(header))
+      .child(v_flex().id("flyout-scroll").flex_1().min_h(0).px(4).py(6)
+        .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+        .children(bodyRows))
+      .when(Boolean(footer), el => el.child(footer));
+  }
+
   unifiedList(t, narrow, mac, width, m) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
     const agentData = this.agents.prepare(allSpaces);
-    const spaceRows = this.spaces.rows(t, narrow, allSpaces, this.agents, agentData, m);
+    const spaceRows = this.spaces.rows(t, narrow, allSpaces, this.agents, agentData, m, (spaceId, at) => {
+      this.openSpaceFlyout(spaceId, at, agentData, m);
+    });
     const spotlight = narrow ? [] : this.agents.spotlightSection(t, agentData, m);
-    const railAgents = narrow ? this.agents.railRows(t, agentData, m) : [];
+    const railSpot = narrow ? this.agents.railSpotlight(t, agentData, at => this.openSpotlightFlyout(at, agentData, m)) : [];
+    const railOrphan = narrow ? this.agents.railOrphanButton(t, agentData, at => this.openOrphansFlyout(at, agentData, m)) : null;
     const active = allSpaces.find(s => s.active)?.id;
     if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
       this.revealed = active;
@@ -111,10 +245,16 @@ export default class UnifiedSide extends View {
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).mb(4).child(this.search(t, mac, width, m))))
       .when(spotlight.length > 0, el => el.child(v_flex().flex_none().px(8).children(spotlight)))
-      .child(this.heading(t, narrow ? "" : this.spacesTitle(t, agentData), m).mt(1).mx(narrow ? 0 : 8)
+      .when(narrow && railSpot.length > 0, el => el.child(
+        v_flex().flex_none().gap(2).pt(2)
+          .children(railSpot)
+          .child(div().mx(10).my(4).h(1).flex_none().bg(t.border)),
+      ))
+      .child(this.heading(t, narrow ? "" : this.spacesTitle(t, agentData), m, narrow).mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
-        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"), m)))
+        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"), narrow ? null : m)))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8).pb(6)
+        .when(narrow, el => el.gap(2))
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
           if (this.spaces.activeAt < 0) return;
@@ -123,18 +263,16 @@ export default class UnifiedSide extends View {
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
         .children(spaceRows)
-        .when(narrow && railAgents.length > 0, el => el
-          .child(div().mx(10).my(6).h(1).flex_none().bg(t.border))
-          .children(railAgents)))
-      .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
-        .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
-          .on_click(toggleSidebar).child("»"))));
+        .when(Boolean(railOrphan), el => el
+          .child(div().mx(10).my(5).h(1).flex_none().bg(t.border))
+          .child(railOrphan)));
   }
 
   render() {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     const m = sidebarMetrics();
+    if (this.flyout) return this.renderFlyout(t, m);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
     const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;

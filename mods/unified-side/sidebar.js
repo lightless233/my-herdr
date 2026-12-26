@@ -1,4 +1,4 @@
-import { layout, layoutOptions, run, setShared, shared, window } from "herdr";
+import { layout, layoutOptions, run, setShared, settings, shared, window } from "herdr";
 
 export const SIDEBAR = { id: "sidebar" };
 export const DEFAULT_SIDEBAR_WIDTH = 280;
@@ -7,6 +7,34 @@ export const railWidth = () => window()?.platform === "macos" ? 76 : 44;
 export const sidebarMode = () => layoutOptions().sidebar_button === "hide" ? "hide" : "rail";
 export const sidebarWidthKey = (name = shared("layout")) => JSON.stringify(["sidebar.width", name]);
 export const resizeSidebar = px => run("layout.resize", { ...SIDEBAR, px });
+
+// Fixed compact geometry for the collapsed rail (independent of sidebar_font_size).
+export const RAIL = {
+  cellW: 32,
+  cellH: 34,
+  btnSize: 26,
+  icon: 15,
+  footBtnW: 20,
+  footIcon: 14,
+  spaceDot: 13,
+  letterBox: 19,
+  letterFont: 10.5,
+  badgeSize: 13,
+  badgeFont: 9,
+  dotSize: 8,
+  spinSize: 11,
+  countH: 11,
+  countFont: 8.5,
+  maxSpotlight: 3,
+  flyoutW: 296,
+};
+
+export function railFlyoutAt(event) {
+  const b = event?.bounds;
+  if (!b) return "pointer";
+  const zoom = Number(settings()?.zoom) || 1;
+  return { x: Math.round(b.x + b.width + 8 * zoom), y: Math.round(b.y) };
+}
 
 export function sidebarMetrics() {
   const raw = Number(layoutOptions().sidebar_font_size);

@@ -6,8 +6,8 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
-import { mark, urgency } from "./agents.js";
-import { sidebarMetrics } from "./sidebar.js";
+import { mark, railCountBadge, railStatusBadge, summarizeSpaceAgents, urgency } from "./agents.js";
+import { RAIL, railFlyoutAt, sidebarMetrics } from "./sidebar.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -32,11 +32,11 @@ function spaceLocations(sp, ps) {
   });
   return { spaceByTab, locations };
 }
-const RAIL_CELL = 32;
+const RAIL_CELL = RAIL.cellW;
 // A space's name and its git tail never shrink below this, so a short one ("api")
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
-const railCell = (el) => h_flex().flex_none().justify_center().child(el);
+const railCell = (el) => h_flex().relative().w_full().flex_none().justify_center().child(el);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
@@ -91,13 +91,11 @@ const colorFill = (t, color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.t
 // selector, modifier or joiner can signal that we matched only part of a glyph.
 const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 
-// A space speaks up only when something in it needs you.
-function glyph(status) {
-  return status === "blocked" || status === "done" ? "●" : "·";
-}
-
-function tone(t, status) {
-  return t[status] ?? t.unknown;
+export function spaceBadge(w, t, fill, { active = true } = {}) {
+  const emoji = EMOJI.exec(w.name)?.[0];
+  if (lettersOn()) return letterMark(w.name, fill, RAIL.letterBox, RAIL.letterFont);
+  if (emoji) return div().text_size(14).child(emoji);
+  return div().size(RAIL.spaceDot).rounded(4).bg(fill).opacity(active ? 1 : 0.84);
 }
 
 export async function coreMachines() {
@@ -418,13 +416,13 @@ export class SpaceList {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors, agentList, agentData, m) {
+  grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout = null) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const drawWithAgents = (r, prevHadKids) => {
       const fill = markFill(t, colors[r.w.id]);
-      if (collapsed) return { rows: [this.compact(r, t, fill, m)], hadKids: false };
       const kids = agentData?.bySpace.get(r.w.id) ?? [];
+      if (collapsed) return { rows: [this.compact(r, t, fill, kids, onOpenSpaceFlyout)], hadKids: false };
       const expandedKids = kids.length > 0 && !this.foldedSpaces.has(r.w.id) && Boolean(agentList);
       const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, prevHadKids, expandedKids);
       if (!expandedKids) return { rows: [spaceRow], hadKids: false };
@@ -439,7 +437,7 @@ export class SpaceList {
       return layout === "loading" || (!layout && this.machines.some(k => k.name === machineName && k.state === "connected"))
         || sp.some(s => (s.machine ?? null) === machineName && !this.shown.has(s.id));
     };
-    const loadingRow = machineName => h_flex().id(`machine-loading-${machineName ?? "local"}`).h(m.treeRowH).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(m.sub).text_color(t.dim).child(collapsed ? "…" : "Loading…");
+    const loadingRow = machineName => h_flex().id(`machine-loading-${machineName ?? "local"}`).h(collapsed ? 24 : m.treeRowH).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(collapsed ? 11 : m.sub).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       const out = [];
@@ -461,9 +459,9 @@ export class SpaceList {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${machineName}` : null;
       const folded = this.folded.has(machineName);
-      const icon = svg(`mods/workspace-chrome/${machineName ? "server" : "monitor"}.svg`).size(m.smIcon + 1).flex_none();
+      const icon = svg(`mods/workspace-chrome/${machineName ? "server" : "monitor"}.svg`).size(collapsed ? 13 : m.smIcon + 1).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
-      const head = h_flex().id(`machine-${machineName ?? "local"}`).h(Math.max(22, m.headH - 2)).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(m.hint).text_color(t.dim)
+      const head = h_flex().id(`machine-${machineName ?? "local"}`).h(collapsed ? 22 : Math.max(22, m.headH - 2)).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(collapsed ? 11 : m.hint).text_color(t.dim)
         .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${machineName} needs a login: run ${login}. Click for Copy.` : machineName ? `${machineName} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
@@ -639,28 +637,52 @@ export class SpaceList {
       );
   }
 
-  compact({ w }, t, fill, m) {
-    const emoji = EMOJI.exec(w.name)?.[0];
+  compact({ w, tree }, t, fill, spaceAgents = [], onOpenSpaceFlyout = null) {
+    const summary = summarizeSpaceAgents(spaceAgents);
+    const ringBg = w.active ? t.selected : t.chrome;
+    const statusBadge = railStatusBadge(t, summary.top, { blockedCount: summary.blockedCount, ringBg });
+    const countBadge = railCountBadge(t, summary.count, ringBg);
+    const tipParts = [w.name];
+    if (summary.count > 0) {
+      tipParts.push(`${summary.count} ${summary.count === 1 ? "agent" : "agents"}`);
+      if (w.active) tipParts.push("click for agents");
+    }
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
-      .w(RAIL_CELL)
-      .h(26)
-      .rounded(6)
+      .w(RAIL.cellW)
+      .h(RAIL.cellH)
+      .rounded(7)
       .justify_center()
       .items_center()
+      .cursor_pointer()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: w.id }))
+      .on_mouse_down("left", (e, cx) => {
+        if (w.active) {
+          if (summary.count > 0) {
+            cx.stop_propagation();
+            onOpenSpaceFlyout?.(w.id, railFlyoutAt(e));
+          }
+          return;
+        }
+        run("space.select", { id: w.id });
+      })
       .on_mouse_down("right", () => this.menu(w))
-      .tooltip(w.name)
-      .child(lettersOn() ? letterMark(w.name, fill, 18, 10.5)
-        : emoji ? div().text_size(14).child(emoji)
-        : div().size(12).rounded(4).bg(fill).opacity(w.active ? 1 : 0.75))
-      .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
+      .tooltip(tipParts.join(" · "))
+      .child(spaceBadge(w, t, fill, { active: w.active }))
+      .when(Boolean(countBadge), (el) => el.child(countBadge))
+      .when(Boolean(statusBadge), (el) => el.child(statusBadge)))
+      .when(w.active, (el) => el.child(
+        div().absolute().left(1).top(8).h(18).w(3).rounded(2).bg(t.accent),
+      ))
+      .when(Boolean(tree), (el) => el.child(
+        div().absolute().left(w.active ? 5 : 4).top(-2).w(4).h(19)
+          .border_l(1.5).border_b(1.5).border_color(t.border).rounded_bl(3),
+      ));
   }
 
-  rows(t, collapsed, sp, agentList = null, agentData = null, m = sidebarMetrics()) {
+  rows(t, collapsed, sp, agentList = null, agentData = null, m = sidebarMetrics(), onOpenSpaceFlyout = null) {
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
@@ -684,7 +706,7 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    const out = this.grouped(t, collapsed, sp, ms, colors, agentList, agentData, m);
+    const out = this.grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout);
     if (!collapsed && agentList && agentData?.orphans?.length) {
       out.push(
         h_flex().id("orphan-agents-head").mt(6).h(Math.max(20, m.headH - 4)).px(8).items_center().text_size(m.sub).font_medium().text_color(t.dim).child("Other agents"),
