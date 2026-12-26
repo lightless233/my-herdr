@@ -2,7 +2,7 @@ import { layout, layoutOptions, run, setShared, settings, shared, window } from 
 
 export const SIDEBAR = { id: "sidebar" };
 export const DEFAULT_SIDEBAR_WIDTH = 280;
-export const expanded = width => typeof width === "number" && width >= 160;
+export const expanded = width => typeof width === "number" && width >= 220;
 export const railWidth = () => window()?.platform === "macos" ? 76 : 44;
 export const sidebarMode = () => layoutOptions().sidebar_button === "hide" ? "hide" : "rail";
 export const sidebarWidthKey = (name = shared("layout")) => JSON.stringify(["sidebar.width", name]);

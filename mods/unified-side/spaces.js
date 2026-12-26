@@ -426,7 +426,7 @@ export class SpaceList {
       const expandedKids = kids.length > 0 && !this.foldedSpaces.has(r.w.id) && Boolean(agentList);
       const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, prevHadKids, expandedKids);
       if (!expandedKids) return { rows: [spaceRow], hadKids: false };
-      const childRows = agentList.treeRowsForItems(t, kids, agentData, m, r.tree ? 22 : 0);
+      const childRows = agentList.treeRowsForItems(t, kids, agentData, m, r.tree ? 22 : 0, { spaceId: r.w.id });
       return { rows: [spaceRow, ...childRows], hadKids: true };
     };
     this.activeAt = -1;

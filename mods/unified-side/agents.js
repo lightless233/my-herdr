@@ -1,7 +1,10 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, openOverlay, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
+import { appKeyFor, normalizeAppTag, sessionIdFromArgv } from "./details.js";
+import { extractAgyLaunchSpec, launchAgyConversation, readForkStore } from "./fork.js";
 import { RAIL, railFlyoutAt } from "./sidebar.js";
+import { openForkTree } from "./tree.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 export const urgency = status => rank[status] ?? 0;
@@ -229,24 +232,226 @@ function helperChoices() {
 }
 const saveHelperChoices = choices => localStorage.setItem("helpers.folded", JSON.stringify(choices));
 
-function treeConnectors(lines, rowH, t) {
-  const mid = Math.round(rowH / 2) + 1;
-  return lines.map(line => {
+function treeConnectors(lines, rowH, t, slotW) {
+  const mid = Math.round(rowH / 2);
+  const half = Math.floor(slotW / 2);
+  return h_flex().flex_none().h(rowH).items_start().children(lines.map((token, idx) => {
+    const kind = token.length > 1 ? token[1] : "";
+    const line = token ? token[0] : "";
+    const color = kind === "f" ? t.accent + "cc" : (kind === "s" ? t.dim + "48" : t.border);
+    const stroke = kind === "s" ? 1 : 1.5;
+    const x = idx === 0 ? 0 : half;
+    const armW = Math.max(4, slotW - x - (idx === 0 ? 2 : 0));
     if (line === "│") {
-      return div().self_start().w(10).h(rowH).mr(3).flex_none()
-        .border_l(1.5).border_color(t.border);
+      return div().relative().w(slotW).h(rowH).flex_none()
+        .child(div().absolute().left(x).top(0).bottom(0).w(stroke).bg(color));
     }
     if (line === "├") {
-      return div().relative().self_start().w(10).h(rowH).mr(3).flex_none()
-        .border_l(1.5).border_color(t.border)
-        .child(div().absolute().left(0).top(mid - 1).w(9).h(1.5).bg(t.border));
+      return div().relative().w(slotW).h(rowH).flex_none()
+        .child(div().absolute().left(x).top(0).bottom(0).w(stroke).bg(color))
+        .child(div().absolute().left(x).top(mid - Math.floor(stroke / 2)).w(armW).h(stroke).bg(color));
     }
     if (line === "└") {
-      return div().self_start().w(10).h(mid).mr(3).flex_none()
-        .border_l(1.5).border_b(1.5).border_color(t.border).rounded_bl(5);
+      return div().relative().w(slotW).h(rowH).flex_none()
+        .child(div().absolute().left(x).top(0).h(mid + 1).w(armW)
+          .border_l(stroke).border_b(stroke).border_color(color).rounded_bl(4));
     }
-    return div().w(10).mr(3).flex_none();
-  });
+    return div().w(slotW).h(rowH).flex_none();
+  }));
+}
+
+function liveSessionIdFor(agent, pane, term) {
+  if (!term || appKeyFor(agent, pane, term) !== "antigravity") return "";
+  const labelApp = normalizeAppTag(term.labels?.["herdr.session_app"]);
+  const labelSid = (!labelApp || labelApp === "antigravity") ? (term.labels?.["herdr.session_id"]?.trim() || "") : "";
+  const argvSid = sessionIdFromArgv(term.foreground?.argv) || sessionIdFromArgv(term.argv);
+  return labelSid || argvSid || "";
+}
+
+export function buildSpaceForkForest(items, storeEdges = {}, sidByAddr = new Map(), allLiveSids = new Set(), termsByAddr = new Map()) {
+  if (!items?.length) return [];
+  const edges = storeEdges && typeof storeEdges === "object" ? storeEdges : {};
+  const childrenMap = new Map();
+  for (const [cid, edge] of Object.entries(edges)) {
+    if (!edge?.parentId) continue;
+    if (!childrenMap.has(edge.parentId)) childrenMap.set(edge.parentId, []);
+    childrenMap.get(edge.parentId).push(cid);
+  }
+
+  const spaceLiveBySid = new Map();
+  const duplicateItems = [];
+  for (const item of items) {
+    const sid = sidByAddr.get(item.agent.address) || "";
+    if (sid) {
+      if (!spaceLiveBySid.has(sid)) spaceLiveBySid.set(sid, item);
+      else duplicateItems.push(item);
+    }
+  }
+
+  const trueRootOf = (sid) => {
+    let cur = sid;
+    const seen = new Set([cur]);
+    while (edges[cur]?.parentId && !seen.has(edges[cur].parentId)) {
+      cur = edges[cur].parentId;
+      seen.add(cur);
+    }
+    return cur;
+  };
+
+  const familyStats = (rootSid) => {
+    const seen = new Set();
+    const stack = [rootSid];
+    const closedSids = [];
+    let live = 0;
+    while (stack.length) {
+      const cur = stack.pop();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      if (allLiveSids.has(cur)) live++;
+      else closedSids.push(cur);
+      for (const ch of childrenMap.get(cur) ?? []) {
+        if (!seen.has(ch)) stack.push(ch);
+      }
+    }
+    return { total: seen.size, live, closedSids };
+  };
+
+  const borrowLaunchSpec = (subtrees, edge) => {
+    if (Array.isArray(edge?.launchFlags) || Array.isArray(edge?.launchPrefix)) {
+      return {
+        prefix: edge.launchPrefix?.length ? edge.launchPrefix : ["agy"],
+        flags: edge.launchFlags ?? [],
+      };
+    }
+    const stack = [...subtrees];
+    while (stack.length) {
+      const n = stack.shift();
+      if (n.kind === "live") {
+        const t = termsByAddr.get(n.item.agent.address);
+        if (t) return extractAgyLaunchSpec(t);
+      }
+      if (n.children?.length) stack.push(...n.children);
+    }
+    return { prefix: ["agy"], flags: [] };
+  };
+
+  const buildSubtree = (curSid, visited) => {
+    if (visited.has(curSid)) return [];
+    visited.add(curSid);
+    const rawKids = [...(childrenMap.get(curSid) ?? [])].sort(
+      (a, b) => (edges[a]?.forkedAt ?? 0) - (edges[b]?.forkedAt ?? 0),
+    );
+    const subtrees = rawKids.flatMap(cid => buildSubtree(cid, visited));
+
+    if (spaceLiveBySid.has(curSid)) {
+      return [{ kind: "live", item: spaceLiveBySid.get(curSid), sid: curSid, children: subtrees }];
+    }
+    if (!subtrees.length) return [];
+    // Parent is live in another space: promote local descendants without duplicating parent as ghost
+    if (allLiveSids.has(curSid)) return subtrees;
+    // Compress consecutive closed ancestors into a single nearest ghost parent row
+    if (subtrees.length === 1 && subtrees[0].kind === "ghost") return subtrees;
+
+    const selfEdge = edges[curSid] ?? null;
+    const kidTitle = rawKids.map(cid => edges[cid]?.sourceTitle?.trim()).find(Boolean) || "";
+    const kidMeta = rawKids.map(cid => edges[cid]).find(e => e?.cwd || e?.space) ?? null;
+    const title = kidTitle || selfEdge?.sourceTitle?.trim() || curSid.slice(0, 8);
+    const cwd = selfEdge?.cwd || kidMeta?.cwd || "";
+    const spaceId = selfEdge?.space || kidMeta?.space || subtrees[0]?.item?.agent?.space || null;
+    const launchSpec = borrowLaunchSpec(subtrees, selfEdge ?? kidMeta);
+
+    return [{
+      kind: "ghost",
+      sid: curSid,
+      title,
+      cwd,
+      spaceId,
+      launchSpec,
+      children: subtrees,
+    }];
+  };
+
+  const collectGhosts = (nodes, out = new Set()) => {
+    for (const n of nodes) {
+      if (n.kind === "ghost") out.add(n.sid);
+      if (n.children?.length) collectGhosts(n.children, out);
+    }
+    return out;
+  };
+
+  const forest = [];
+  const emittedFamilies = new Set();
+
+  for (const item of items) {
+    if (duplicateItems.includes(item)) continue;
+    const sid = sidByAddr.get(item.agent.address) || "";
+    const inGraph = Boolean(sid) && (Boolean(edges[sid]) || childrenMap.has(sid));
+    if (!inGraph) {
+      forest.push({
+        kind: "live",
+        item,
+        sid,
+        rootSid: sid,
+        famTotal: 1,
+        famLive: 1,
+        closedNonGhost: 0,
+        children: [],
+      });
+      continue;
+    }
+    const rootSid = trueRootOf(sid);
+    if (emittedFamilies.has(rootSid)) continue;
+    emittedFamilies.add(rootSid);
+
+    const built = buildSubtree(rootSid, new Set());
+    const stats = familyStats(rootSid);
+    const shownGhosts = collectGhosts(built);
+    const closedNonGhost = stats.closedSids.filter(s => !shownGhosts.has(s)).length;
+
+    built.forEach((node, i) => {
+      node.rootSid = rootSid;
+      node.famTotal = stats.total;
+      node.famLive = stats.live;
+      node.closedNonGhost = i === 0 ? closedNonGhost : 0;
+      forest.push(node);
+    });
+  }
+
+  for (const item of duplicateItems) {
+    forest.push({
+      kind: "live",
+      item,
+      sid: sidByAddr.get(item.agent.address) || "",
+      rootSid: "",
+      famTotal: 1,
+      famLive: 1,
+      closedNonGhost: 0,
+      children: [],
+    });
+  }
+
+  return forest;
+}
+
+function collectLiveItemsFromForest(nodes, out = []) {
+  for (const n of nodes) {
+    if (n.kind === "live") out.push(n.item);
+    if (n.children?.length) collectLiveItemsFromForest(n.children, out);
+  }
+  return out;
+}
+
+function countExtraForestRows(nodes) {
+  let extra = 0;
+  const walk = (list) => {
+    for (const n of list) {
+      if (n.kind === "ghost") extra++;
+      if (n.closedNonGhost > 0) extra++;
+      if (n.children?.length) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return extra;
 }
 
 export class AgentList {
@@ -409,10 +614,30 @@ export class AgentList {
         || (this.changed[b.agent.address]?.at ?? 0) - (this.changed[a.agent.address]?.at ?? 0)
         || b.agent.seq - a.agent.seq);
 
-    const ordered = [
-      ...orderedSpaces.flatMap(s => bySpace.get(s.id) ?? []),
-      ...orphans,
-    ];
+    const ordered = [];
+    const byAddr = new Map(all.map(t => [t.address, t]));
+    const paneByTerm = new Map(panes().filter(p => p.terminal).map(p => [p.terminal, p]));
+    const sidByAddr = new Map();
+    const allLiveSids = new Set();
+    for (const item of top) {
+      const addr = item.agent.address;
+      const sid = liveSessionIdFor(item.agent, paneByTerm.get(addr), byAddr.get(addr));
+      if (sid) {
+        sidByAddr.set(addr, sid);
+        allLiveSids.add(sid);
+      }
+    }
+    const storeEdges = readForkStore().edges;
+    const forestBySpace = new Map();
+    for (const s of orderedSpaces) {
+      const spItems = bySpace.get(s.id) ?? [];
+      const forest = buildSpaceForkForest(spItems, storeEdges, sidByAddr, allLiveSids, byAddr);
+      forestBySpace.set(s.id, forest);
+      collectLiveItemsFromForest(forest, ordered);
+    }
+    const orphanForest = buildSpaceForkForest(orphans, storeEdges, sidByAddr, allLiveSids, byAddr);
+    collectLiveItemsFromForest(orphanForest, ordered);
+
     setAgentOrder(ordered.map(({ agent }) => agent.address));
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), all, sessionCache);
@@ -426,11 +651,14 @@ export class AgentList {
       titles,
       shown,
       bySpace,
+      forestBySpace,
+      orphanForest,
       orphans,
       spotlight,
       ordered,
       totalCount: list.length,
       needsCount,
+      extraRowsFor: (spaceId) => countExtraForestRows(spaceId ? (forestBySpace.get(spaceId) ?? []) : orphanForest),
     };
   }
 
@@ -443,6 +671,10 @@ export class AgentList {
       showSpace = false,
       folded = false,
       forced = false,
+      forkDepth = 0,
+      cappedDepth = false,
+      famTotal = 1,
+      rootSid = "",
       onActivate = null,
     } = opts;
     const toggle = (_e, cx) => {
@@ -453,13 +685,16 @@ export class AgentList {
     const hoverKey = `${prefix}:${a.address}`;
     const duration = age(now - (this.changed[a.address]?.at ?? now));
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-    const pic = appIcon(a.program, m.subIcon, t);
+    const pic = forkDepth > 0
+      ? svg("mods/workspace-chrome/git-branch.svg").size(Math.max(11, m.subIcon - 1)).flex_none().text_color(t.accent)
+      : appIcon(a.program, m.subIcon, t);
     const { label, detail } = labelInfo ?? { label: a.program?.name || "", detail: null };
     const title = showSpace
       ? a.space_name || label
       : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const rowH = m.subRowH;
+    const slotW = Math.max(14, m.subIcon);
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
 
@@ -468,7 +703,7 @@ export class AgentList {
       .h(rowH)
       .pl(lines.length ? treeIndent : 8)
       .pr(8)
-      .gap(6)
+      .gap(5)
       .rounded(7)
       .flex_none()
       .items_center()
@@ -496,22 +731,43 @@ export class AgentList {
           props: { menu: "agent", terminal: a.address, pane: a.pane, tab: a.tab, space: a.space },
         });
       })
-      .when(lines.length > 0, el => el.children(treeConnectors(lines, rowH, t)))
-      .when(Boolean(pic), el => el.child(div().id(`${prefix}-icon-${a.address}`).flex_none().child(pic)
-        .when(!showSpace && members.length > 0 && !forced, iconEl => iconEl.on_click(toggle))))
-      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
+      .child(h_flex().flex_none().items_center()
+        .when(lines.length > 0, el => el.child(treeConnectors(lines, rowH, t, slotW)))
+        .when(Boolean(pic), el => el.child(
+          h_flex().id(`${prefix}-icon-${a.address}`).w(slotW).h(rowH).flex_none().items_center().justify_center()
+            .when(!showSpace && members.length > 0 && !forced, iconEl => iconEl
+              .tooltip(folded ? "Show helpers" : "Hide helpers")
+              .on_click(toggle))
+            .child(pic),
+        )))
+      .child(h_flex().flex_1().min_w(0).items_center().gap(4)
+        .when(cappedDepth, el => el.child(div().flex_none().text_size(m.sub).text_color(t.accent).child("↳")))
         .child(div().min_w(0).max_w(showSpace && detail ? 112 : 260).truncate()
           .text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground)
           .child(title))
         .when(showSpace && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
       .when(Boolean(machine), el => el.child(div().text_size(m.tiny).text_color(t.dim).child(machine)))
-      .when(!showSpace && members.length > 0, el => el.child(h_flex().id(`${prefix}-helper-fold-${a.address}`).gap(2).flex_none().items_center()
-        .text_size(m.sub).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
-        .when(!forced, btn => btn.h(Math.max(16, Math.round(18 * m.scale))).px(3).rounded(4).cursor_pointer()
-          .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
-        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(m.chevron))
-        .when(folded, btn => btn.child(String(members.length)))))
+      .when(!showSpace && forkDepth === 0 && famTotal > 1, el => el.child(
+        h_flex().id(`${prefix}-fork-tree-${a.address}`).h(Math.max(15, Math.round(16 * m.scale))).px(4).gap(2).flex_none()
+          .items_center().rounded(4).bg(t.accent + "18").text_size(m.tiny).font_semibold().text_color(t.accent)
+          .hover(s => s.bg(t.accent + "32")).cursor_pointer()
+          .tooltip(`Show Fork Tree (${famTotal} branches)`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            onActivate?.();
+            openForkTree({ terminal: a.address, pane: a.pane, tab: a.tab, space: a.space, rootSid });
+          })
+          .child(svg("mods/workspace-chrome/branch.svg").size(Math.max(10, m.chevron - 1)).flex_none())
+          .child(String(famTotal)),
+      ))
+      .when(!showSpace && members.length > 0 && folded, el => el.child(h_flex().id(`${prefix}-helper-fold-${a.address}`).gap(2).flex_none().items_center()
+        .text_size(m.tiny).text_color(t[helperStatus] ?? t.dim)
+        .h(Math.max(15, Math.round(16 * m.scale))).px(3).rounded(4).cursor_pointer()
+        .hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_click(toggle).tooltip("Show helpers")
+        .child(svg("mods/workspace-chrome/chevron-right.svg").size(Math.max(9, m.chevron - 1)))
+        .child(String(members.length))))
       .when(this.hovered === hoverKey, el => el.child(
         div().id(`${prefix}-pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -525,10 +781,107 @@ export class AgentList {
       .child(mark(t, showSpace ? (a.status === "blocked" ? "blocked" : a.status) : a.status, false, m));
   }
 
-  helperRow(t, parent, kid, shown, listed, leadLines, baseIndent, m, rootIndent = null, onActivate = null) {
+  ghostParentRow(t, ghost, lines, baseIndent, m, rootIndent = null, onActivate = null) {
+    const rowH = m.subRowH;
+    const slotW = Math.max(14, m.subIcon);
+    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
+    const resume = () => {
+      onActivate?.();
+      launchAgyConversation({
+        sessionId: ghost.sid,
+        spaceId: ghost.spaceId,
+        cwd: ghost.cwd,
+        launchSpec: ghost.launchSpec,
+      });
+    };
+    const showTree = () => {
+      onActivate?.();
+      openForkTree({ knownSid: ghost.sid, rootSid: ghost.rootSid || ghost.sid, space: ghost.spaceId });
+    };
+
+    return h_flex()
+      .id(`ghost-${ghost.sid}`)
+      .h(rowH)
+      .pl(lines.length ? treeIndent : 8)
+      .pr(8)
+      .gap(5)
+      .rounded(7)
+      .flex_none()
+      .items_center()
+      .text_size(Math.max(10, m.base - 0.5))
+      .hover(s => s.bg(t.hover))
+      .cursor_pointer()
+      .tooltip(`Closed parent conversation (${ghost.sid.slice(0, 8)}) — click to Resume, right-click for Fork Tree`)
+      .on_click(resume)
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        showTree();
+      })
+      .child(h_flex().flex_none().items_center()
+        .when(lines.length > 0, el => el.child(treeConnectors(lines, rowH, t, slotW)))
+        .child(h_flex().w(slotW).h(rowH).flex_none().items_center().justify_center()
+          .child(svg("mods/workspace-chrome/branch.svg").size(Math.max(11, m.subIcon - 1)).flex_none().text_color(t.dim).opacity(0.65))))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(ghost.title))
+      .when(ghost.famTotal > 1, el => el.child(
+        h_flex().id(`ghost-tree-${ghost.sid}`).h(Math.max(15, Math.round(16 * m.scale))).px(4).gap(2).flex_none()
+          .items_center().rounded(4).bg(t.accent + "18").text_size(m.tiny).font_semibold().text_color(t.accent)
+          .hover(s => s.bg(t.accent + "32")).cursor_pointer()
+          .tooltip(`Show Fork Tree (${ghost.famTotal} branches)`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); showTree(); })
+          .child(svg("mods/workspace-chrome/branch.svg").size(Math.max(10, m.chevron - 1)).flex_none())
+          .child(String(ghost.famTotal)),
+      ))
+      .child(h_flex().h(Math.max(15, Math.round(16 * m.scale))).px(4).flex_none().items_center().rounded(4)
+        .border_1().border_color(t.border).text_size(m.tiny).text_color(t.dim)
+        .child("Resume"));
+  }
+
+  closedSummaryRow(t, node, lines, baseIndent, m, rootIndent = null, onActivate = null) {
+    const rowH = m.helperRowH;
+    const slotW = Math.max(14, m.subIcon);
+    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
+    const count = node.closedNonGhost;
+    const target = node.kind === "live"
+      ? { terminal: node.item.agent.address, pane: node.item.agent.pane, tab: node.item.agent.tab, space: node.item.agent.space, rootSid: node.rootSid }
+      : { knownSid: node.sid, rootSid: node.rootSid || node.sid, space: node.spaceId };
+    return h_flex()
+      .id(`closed-summary-${node.rootSid || node.sid}`)
+      .h(rowH)
+      .pl(treeIndent)
+      .pr(8)
+      .gap(5)
+      .rounded(6)
+      .flex_none()
+      .items_center()
+      .text_size(m.hint)
+      .text_color(t.dim)
+      .hover(s => s.bg(t.hover).text_color(t.accent))
+      .cursor_pointer()
+      .tooltip("Open Fork Tree to inspect or resume closed branches")
+      .on_click(() => {
+        onActivate?.();
+        openForkTree(target);
+      })
+      .child(treeConnectors(lines, rowH, t, slotW))
+      .child(div().flex_1().min_w(0).truncate()
+        .child(`${count} closed ${count === 1 ? "branch" : "branches"} · Show tree`));
+  }
+
+  helperRow(t, parent, kid, shown, listed, leadLines, baseIndent, m, rootIndent = null, onActivate = null, hasSiblingsAfter = false) {
     const { terminal: k, status, lines } = kid;
-    const pic = appIcon(k.program, Math.max(11, m.subIcon - 1), t);
-    const fullLines = [...leadLines, ...lines];
+    const slotW = Math.max(14, m.subIcon);
+    const pic = appIcon(k.program, Math.max(10, m.subIcon - 2), t);
+    const styledLines = lines.map((ch, idx) => {
+      if (idx === 0 && hasSiblingsAfter) {
+        if (ch === "└") return "├s";
+        if (ch === "") return "│s";
+      }
+      return ch ? `${ch}s` : "";
+    });
+    const fullLines = [...leadLines, ...styledLines];
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     return h_flex()
@@ -536,7 +889,7 @@ export class AgentList {
       .h(m.helperRowH)
       .pl(treeIndent)
       .pr(8)
-      .gap(6)
+      .gap(5)
       .rounded(7)
       .flex_none()
       .items_center()
@@ -557,10 +910,13 @@ export class AgentList {
           props: { menu: "helper", terminal: k.address },
         });
       })
-      .children(treeConnectors(fullLines, m.helperRowH, t))
-      .when(Boolean(pic), el => el.child(pic))
+      .child(h_flex().flex_none().items_center()
+        .child(treeConnectors(fullLines, m.helperRowH, t, slotW))
+        .when(Boolean(pic), el => el.child(
+          h_flex().w(slotW).h(m.helperRowH).pl(3).flex_none().items_center().justify_center().opacity(0.65).child(pic),
+        )))
       .child(div().flex_1().min_w(0).truncate().text_size(m.sub)
-        .text_color(k.address === shown ? t.foreground : t.muted)
+        .text_color(k.address === shown ? t.foreground : t.dim)
         .child(k.name || k.template || k.program?.name || k.address))
       .child(mark(t, status, false, m));
   }
@@ -601,27 +957,77 @@ export class AgentList {
 
   treeRowsForItems(t, items, data, m, baseIndent = 0, opts = {}) {
     if (!items?.length) return [];
-    const { onActivate = null, rootIndent = null } = opts;
+    const { onActivate = null, rootIndent = null, spaceId = null } = opts;
     const choices = helperChoices();
-    return items.flatMap(({ agent: a }, idx) => {
-      const last = idx === items.length - 1;
-      const kids = data.helpers.get(a.address) ?? [];
-      const forced = kids.some(k => k.status === "blocked");
-      const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
-      const row = this.agentRow(t, a, data.titles.get(a.address), kids, data.now, m, {
-        prefix: "agent",
-        lines: [last ? "└" : "├"],
-        baseIndent,
-        rootIndent,
-        showSpace: false,
-        folded,
-        forced,
-        onActivate,
-      });
-      if (folded || !kids.length) return [row];
-      const lead = [last ? "" : "│"];
-      return [row, ...kids.map(k => this.helperRow(t, a.address, k, data.shown, data.listed, lead, baseIndent, m, rootIndent, onActivate))];
+    const forest = spaceId
+      ? (data.forestBySpace?.get(spaceId) ?? [])
+      : (data.orphanForest ?? []);
+
+    // Fallback when caller didn't pass spaceId and forest isn't pre-matched
+    const roots = forest.length ? forest : items.map(item => ({
+      kind: "live", item, sid: "", rootSid: "", famTotal: 1, famLive: 1, closedNonGhost: 0, children: [],
+    }));
+
+    const out = [];
+    const renderNode = (node, leadCols, isLast, depth, hasClosedTail) => {
+      const cappedDepth = depth > 2;
+      const effectiveLead = cappedDepth ? leadCols.slice(0, 2) : leadCols;
+      const myConnector = depth === 0
+        ? (isLast ? "└" : "├")
+        : (isLast ? "└f" : "├f");
+      const myLines = [...effectiveLead, myConnector];
+      const nextLead = cappedDepth
+        ? effectiveLead
+        : [...effectiveLead, isLast ? "" : (depth === 0 ? "│" : "│f")];
+
+      const hasForkKids = Boolean(node.children?.length);
+      const hasClosedRow = depth === 0 && node.closedNonGhost > 0;
+
+      if (node.kind === "ghost") {
+        out.push(this.ghostParentRow(t, node, myLines, baseIndent, m, rootIndent, onActivate));
+      } else {
+        const a = node.item.agent;
+        const kids = data.helpers.get(a.address) ?? [];
+        const forced = kids.some(k => k.status === "blocked");
+        const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;
+        out.push(this.agentRow(t, a, data.titles.get(a.address), kids, data.now, m, {
+          prefix: "agent",
+          lines: myLines,
+          baseIndent,
+          rootIndent,
+          showSpace: false,
+          folded,
+          forced,
+          forkDepth: depth,
+          cappedDepth,
+          famTotal: node.famTotal ?? 1,
+          rootSid: node.rootSid || node.sid || "",
+          onActivate,
+        }));
+        if (!folded && kids.length) {
+          const siblingsAfterHelpers = hasForkKids || hasClosedRow;
+          for (const k of kids) {
+            out.push(this.helperRow(t, a.address, k, data.shown, data.listed, nextLead, baseIndent, m, rootIndent, onActivate, siblingsAfterHelpers));
+          }
+        }
+      }
+
+      if (hasForkKids) {
+        node.children.forEach((ch, cIdx) => {
+          const chLast = cIdx === node.children.length - 1 && !hasClosedRow;
+          renderNode(ch, nextLead, chLast, depth + 1, false);
+        });
+      }
+
+      if (hasClosedRow) {
+        out.push(this.closedSummaryRow(t, node, [...nextLead, "└s"], baseIndent, m, rootIndent, onActivate));
+      }
+    };
+
+    roots.forEach((root, idx) => {
+      renderNode(root, [], idx === roots.length - 1, 0, false);
     });
+    return out;
   }
 
   railSpotlight(t, data, onOpenSpotlight) {

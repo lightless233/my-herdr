@@ -122,12 +122,13 @@ export default class UnifiedSide extends View {
     const kids = agentData.bySpace.get(spaceId) ?? [];
     if (!kids.length) return;
     const helperRows = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
+    const extra = agentData.extraRowsFor?.(spaceId) ?? 0;
     openOverlay({
       mod: "unified-side",
       kind: "popup",
       at,
       width: RAIL.flyoutW,
-      height: flyoutHeight(kids.length + helperRows, m, true),
+      height: flyoutHeight(kids.length + helperRows + extra, m, true),
       props: { flyout: "space", space: spaceId },
     });
   }
@@ -147,12 +148,13 @@ export default class UnifiedSide extends View {
   openOrphansFlyout(at, agentData, m) {
     if (!agentData.orphans.length) return;
     const helperRows = agentData.orphans.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
+    const extra = agentData.extraRowsFor?.(null) ?? 0;
     openOverlay({
       mod: "unified-side",
       kind: "popup",
       at,
       width: RAIL.flyoutW,
-      height: flyoutHeight(agentData.orphans.length + helperRows, m, false),
+      height: flyoutHeight(agentData.orphans.length + helperRows + extra, m, false),
       props: { flyout: "orphans" },
     });
   }
@@ -184,7 +186,7 @@ export default class UnifiedSide extends View {
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).child(space.name))
         .when(Boolean(space.machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(space.machine)));
       bodyRows = kids.length
-        ? this.agents.treeRowsForItems(t, kids, agentData, m, 0, { onActivate: close, rootIndent: 10 })
+        ? this.agents.treeRowsForItems(t, kids, agentData, m, 0, { onActivate: close, rootIndent: 10, spaceId: space.id })
         : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No running agents")];
       const countText = `${kids.length} ${kids.length === 1 ? "agent" : "agents"}${helperCount ? ` · ${helperCount} ${helperCount === 1 ? "helper" : "helpers"}` : ""}`;
       footer = h_flex().h(30).px(12).flex_none().items_center().justify_between().border_t(1).border_color(t.border)
