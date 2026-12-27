@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, hc, openOverlay, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
+import { agents, terminals, panes, focused, spaces, hc, home, openOverlay, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
 import { appKeyFor, normalizeAppTag, sessionIdFromArgv } from "./details.js";
 import { extractAgyLaunchSpec, launchAgyConversation, readForkStore } from "./fork.js";
 import { RAIL, railFlyoutAt } from "./sidebar.js";
@@ -206,6 +206,34 @@ function appIcon(program, size, t) {
   return program.tint
     ? svg(program.icon).size(size).flex_none().text_color(t.foreground)
     : image(program.icon).size(size).flex_none();
+}
+
+function shortFolder(cwd) {
+  if (!cwd) return "";
+  const h = home();
+  if (h && cwd === h) return "~";
+  if (h && cwd.startsWith(h + "/")) return "~" + cwd.slice(h.length);
+  return cwd;
+}
+
+function terminalProgramIcon(program, size, color) {
+  const path = program?.icon || "icons/shell.svg";
+  const tint = program?.icon ? Boolean(program.tint) : true;
+  return tint
+    ? svg(path).size(size).flex_none().text_color(color)
+    : image(path).size(size).flex_none();
+}
+
+function terminalLabel(pane, tab, panesInTab) {
+  const manualPane = pane.name?.trim();
+  if (manualPane) return manualPane;
+  if (panesInTab === 1 && tab?.named && tab.name?.trim()) return tab.name.trim();
+  const progName = pane.program?.name?.trim() || "";
+  if (pane.program?.shell && progName) return progName;
+  if (pane.program?.key && pane.program.key !== "program" && progName) return progName;
+  const rawTitle = pane.title?.trim() || "";
+  const liveTitle = rawTitle && rawTitle !== pane.terminal && !/^t\d+$/.test(rawTitle) ? rawTitle : "";
+  return liveTitle || progName || "Terminal";
 }
 
 export function mark(t, status, compact = false, m = null) {
@@ -615,8 +643,9 @@ export class AgentList {
         || b.agent.seq - a.agent.seq);
 
     const ordered = [];
+    const allPanes = panes();
     const byAddr = new Map(all.map(t => [t.address, t]));
-    const paneByTerm = new Map(panes().filter(p => p.terminal).map(p => [p.terminal, p]));
+    const paneByTerm = new Map(allPanes.filter(p => p.terminal).map(p => [p.terminal, p]));
     const sidByAddr = new Map();
     const allLiveSids = new Set();
     for (const item of top) {
@@ -638,6 +667,58 @@ export class AgentList {
     const orphanForest = buildSpaceForkForest(orphans, storeEdges, sidByAddr, allLiveSids, byAddr);
     collectLiveItemsFromForest(orphanForest, ordered);
 
+    // Non-agent terminal panes grouped by space (pane-level, matching agents()).
+    const tabMetaById = new Map();
+    for (const s of orderedSpaces) {
+      for (const tab of s.tabs ?? []) {
+        tabMetaById.set(tab.id, { spaceId: s.id, spaceName: s.name, tab });
+      }
+    }
+    const paneCountByTab = new Map();
+    for (const p of allPanes) {
+      paneCountByTab.set(p.tab, (paneCountByTab.get(p.tab) ?? 0) + 1);
+    }
+    const agentPaneIds = new Set(list.map(a => a.pane).filter(Boolean));
+    const agentAddrs = new Set(list.map(a => a.address));
+    const terminalsBySpace = new Map();
+    allPanes.forEach((p, paneOrder) => {
+      if (!p.terminal) return;
+      if (agentPaneIds.has(p.pane) || agentAddrs.has(p.terminal) || nested.has(p.terminal)) return;
+      const meta = tabMetaById.get(p.tab);
+      if (!meta) return;
+      const count = paneCountByTab.get(p.tab) ?? 1;
+      const baseTitle = terminalLabel(p, meta.tab, count);
+      const entry = {
+        pane: p,
+        tab: meta.tab,
+        spaceId: meta.spaceId,
+        spaceName: meta.spaceName,
+        term: byAddr.get(p.terminal) ?? null,
+        baseTitle,
+        title: baseTitle,
+        paneOrder,
+      };
+      if (!terminalsBySpace.has(meta.spaceId)) terminalsBySpace.set(meta.spaceId, []);
+      terminalsBySpace.get(meta.spaceId).push(entry);
+    });
+    for (const spTerms of terminalsBySpace.values()) {
+      spTerms.sort((a, b) => (a.tab.index ?? 0) - (b.tab.index ?? 0) || a.paneOrder - b.paneOrder);
+      const groups = new Map();
+      for (const entry of spTerms) {
+        if (!groups.has(entry.baseTitle)) groups.set(entry.baseTitle, []);
+        groups.get(entry.baseTitle).push(entry);
+      }
+      for (const group of groups.values()) {
+        if (group.length <= 1) continue;
+        const tabIds = new Set(group.map(x => x.tab.id));
+        const allDistinctNumericTabs = tabIds.size === group.length
+          && group.every(x => /^\d+$/.test(x.tab?.name ?? ""));
+        group.forEach((entry, i) => {
+          entry.title = `${entry.baseTitle} · ${allDistinctNumericTabs ? entry.tab.name : i + 1}`;
+        });
+      }
+    }
+
     setAgentOrder(ordered.map(({ agent }) => agent.address));
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), all, sessionCache);
@@ -651,6 +732,7 @@ export class AgentList {
       titles,
       shown,
       bySpace,
+      terminalsBySpace,
       forestBySpace,
       orphanForest,
       orphans,
@@ -955,16 +1037,65 @@ export class AgentList {
     ];
   }
 
+  terminalRow(t, item, lines, baseIndent, m, rootIndent = null, onActivate = null) {
+    const { pane: p, spaceId, spaceName, title } = item;
+    const rowH = m.subRowH;
+    const slotW = Math.max(14, m.subIcon);
+    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
+    const machine = p.terminal?.includes("/") ? p.terminal.split("/")[0] : null;
+    const pic = terminalProgramIcon(p.program, Math.max(11, m.subIcon - 1), p.focused ? t.foreground : t.dim);
+    const cwd = shortFolder(p.cwd);
+    const tip = [spaceName, title, cwd, machine].filter(Boolean).join(" · ");
+
+    return h_flex()
+      .id(`term-pane-${p.pane}`)
+      .h(rowH)
+      .pl(lines.length ? treeIndent : 8)
+      .pr(8)
+      .gap(5)
+      .rounded(7)
+      .flex_none()
+      .items_center()
+      .text_size(Math.max(10, m.base - 0.5))
+      .when(p.focused, el => el.bg(t.selected))
+      .hover(s => s.bg(t.hover))
+      .cursor_pointer()
+      .tooltip(tip)
+      .on_click(() => {
+        run("pane.focus", { pane: p.pane });
+        onActivate?.();
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        onActivate?.();
+        openOverlay({
+          mod: "unified-side",
+          kind: "popup",
+          width: 216,
+          props: { menu: "terminal", terminal: p.terminal, pane: p.pane, tab: p.tab, space: spaceId },
+        });
+      })
+      .child(h_flex().flex_none().items_center()
+        .when(lines.length > 0, el => el.child(treeConnectors(lines, rowH, t, slotW)))
+        .child(h_flex().w(slotW).h(rowH).flex_none().items_center().justify_center().child(pic)))
+      .child(div().flex_1().min_w(0).truncate()
+        .text_color(p.focused ? t.foreground : t.muted)
+        .child(title))
+      .when(Boolean(machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(machine)));
+  }
+
   treeRowsForItems(t, items, data, m, baseIndent = 0, opts = {}) {
-    if (!items?.length) return [];
     const { onActivate = null, rootIndent = null, spaceId = null } = opts;
+    const spaceTerms = spaceId ? (data.terminalsBySpace?.get(spaceId) ?? []) : [];
+    if (!items?.length && !spaceTerms.length) return [];
     const choices = helperChoices();
     const forest = spaceId
       ? (data.forestBySpace?.get(spaceId) ?? [])
       : (data.orphanForest ?? []);
 
     // Fallback when caller didn't pass spaceId and forest isn't pre-matched
-    const roots = forest.length ? forest : items.map(item => ({
+    const roots = forest.length ? forest : (items ?? []).map(item => ({
       kind: "live", item, sid: "", rootSid: "", famTotal: 1, famLive: 1, closedNonGhost: 0, children: [],
     }));
 
@@ -1025,7 +1156,11 @@ export class AgentList {
     };
 
     roots.forEach((root, idx) => {
-      renderNode(root, [], idx === roots.length - 1, 0, false);
+      renderNode(root, [], idx === roots.length - 1 && spaceTerms.length === 0, 0, false);
+    });
+    spaceTerms.forEach((termItem, idx) => {
+      const connector = idx === spaceTerms.length - 1 ? "└" : "├";
+      out.push(this.terminalRow(t, termItem, [connector], baseIndent, m, rootIndent, onActivate));
     });
     return out;
   }

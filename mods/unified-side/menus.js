@@ -392,10 +392,49 @@ export class SidebarMenu {
     closeOverlay(props().overlay);
   }
 
+  terminalItems() {
+    const { terminal, pane, tab, space } = this.options;
+    const allPanes = panes();
+    const paneObj = pane ? allPanes.find(p => p.pane === pane) : null;
+    const tabId = tab || paneObj?.tab || null;
+    const panesInTab = tabId ? allPanes.filter(p => p.tab === tabId) : [];
+    const singlePane = panesInTab.length === 1;
+    const hasManualPane = Boolean(paneObj?.name?.trim());
+    const close = () => closeOverlay(props().overlay);
+
+    const renameAction = () => {
+      close();
+      if (singlePane && tabId && !hasManualPane) run("tab.rename", { id: tabId });
+      else if (pane) run("pane.rename", { pane });
+    };
+
+    return [
+      ...(pane ? [{ label: "Rename", icon: "square-pen", hint: singlePane ? this.shortcutHint("tab.rename") : "", action: renameAction }] : []),
+      ...(terminal ? [{
+        label: "Details",
+        icon: "file-text",
+        action: () => {
+          close();
+          openDetailsDialog({ terminal, pane, tab: tabId, space });
+        },
+      }] : []),
+      ...(pane ? [{
+        label: "Close",
+        icon: "x",
+        separated: true,
+        action: () => {
+          close();
+          run("pane.close", { pane });
+        },
+      }] : []),
+    ];
+  }
+
   menuItems() {
     switch (this.options.menu) {
       case "space": return this.spaceItems();
       case "agent": return this.agentItems();
+      case "terminal": return this.terminalItems();
       case "helper": return this.helperItems();
       case "tab": return this.tabItems();
       default: return this.machines();

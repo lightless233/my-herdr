@@ -423,9 +423,11 @@ export class SpaceList {
     const drawWithAgents = (r, prevHadKids) => {
       const fill = markFill(t, colors[r.w.id]);
       const kids = agentData?.bySpace.get(r.w.id) ?? [];
-      if (collapsed) return { rows: [this.compact(r, t, fill, kids, onOpenSpaceFlyout)], hadKids: false };
-      const expandedKids = kids.length > 0 && !this.foldedSpaces.has(r.w.id) && Boolean(agentList);
-      const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, prevHadKids, expandedKids);
+      const terms = agentData?.terminalsBySpace?.get(r.w.id) ?? [];
+      const hasKids = kids.length > 0 || terms.length > 0;
+      if (collapsed) return { rows: [this.compact(r, t, fill, kids, terms, onOpenSpaceFlyout)], hadKids: false };
+      const expandedKids = hasKids && !this.foldedSpaces.has(r.w.id) && Boolean(agentList);
+      const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, terms, prevHadKids, expandedKids);
       if (!expandedKids) return { rows: [spaceRow], hadKids: false };
       const childRows = agentList.treeRowsForItems(t, kids, agentData, m, r.tree ? 22 : 0, { spaceId: r.w.id });
       return { rows: [spaceRow, ...childRows], hadKids: true };
@@ -565,15 +567,16 @@ export class SpaceList {
     });
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp, m, spaceAgents = [], topGap = false, expandedKids = false) {
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, m, spaceAgents = [], spaceTerminals = [], topGap = false, expandedKids = false) {
     const on = w.active;
     const hovered = this.hoveredSpace === w.id;
-    const childFocused = expandedKids && spaceAgents.some(x => x.agent.focused);
+    const childFocused = expandedKids && (spaceAgents.some(x => x.agent.focused) || spaceTerminals.some(x => x.pane.focused));
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
-    const hasAgents = spaceAgents.length > 0;
+    const totalChildren = spaceAgents.length + spaceTerminals.length;
+    const hasChildren = totalChildren > 0;
     const folded = this.foldedSpaces.has(w.id);
-    const topStatus = hasAgents && folded
+    const topStatus = spaceAgents.length > 0 && folded
       ? spaceAgents.reduce((top, x) => urgency(x.state) > urgency(top) ? x.state : top, null)
       : null;
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
@@ -633,10 +636,10 @@ export class SpaceList {
           .gap(6)
           .items_center()
           .when(Boolean(tree), el => el.pl(22))
-          .child(hasAgents
+          .child(hasChildren
             ? h_flex().id(`space-fold-${w.id}`).size(chevronSlot).flex_none().items_center().justify_center().rounded(4)
                 .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
-                .tooltip(folded ? "Show agents" : "Hide agents")
+                .tooltip(folded ? "Expand" : "Collapse")
                 .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                 .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
                 .on_click((_e, cx) => { cx.stop_propagation(); this.toggleSpaceFold(w.id, cx); })
@@ -650,8 +653,8 @@ export class SpaceList {
             .text_color(on ? t.foreground : t.muted)
             .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .child(g ? this.gitTail(g, tree, w.name, t, m) : div().flex_1())
-          .when(hasAgents && folded, el => el.child(h_flex().flex_none().items_center().gap(4)
-            .child(div().text_size(m.sub).text_color(t.dim).child(String(spaceAgents.length)))
+          .when(hasChildren && folded, el => el.child(h_flex().flex_none().items_center().gap(4)
+            .child(div().text_size(m.sub).text_color(t.dim).child(String(totalChildren)))
             .when(Boolean(topStatus) && topStatus !== "idle", s => s.child(mark(t, topStatus, true, m)))))
           .when(showAdd, el => el.child(
             h_flex().id(`space-new-${w.id}`).size(addBtnSize).flex_none().items_center().justify_center().rounded(5)
@@ -668,16 +671,16 @@ export class SpaceList {
       );
   }
 
-  compact({ w, tree }, t, fill, spaceAgents = [], onOpenSpaceFlyout = null) {
+  compact({ w, tree }, t, fill, spaceAgents = [], spaceTerminals = [], onOpenSpaceFlyout = null) {
     const summary = summarizeSpaceAgents(spaceAgents);
+    const totalItems = summary.count + spaceTerminals.length;
     const ringBg = w.active ? t.selected : t.chrome;
     const statusBadge = railStatusBadge(t, summary.top, { blockedCount: summary.blockedCount, ringBg });
-    const countBadge = railCountBadge(t, summary.count, ringBg);
+    const countBadge = railCountBadge(t, totalItems, ringBg);
     const tipParts = [w.name];
-    if (summary.count > 0) {
-      tipParts.push(`${summary.count} ${summary.count === 1 ? "agent" : "agents"}`);
-      if (w.active) tipParts.push("click for agents");
-    }
+    if (summary.count > 0) tipParts.push(`${summary.count} ${summary.count === 1 ? "agent" : "agents"}`);
+    if (spaceTerminals.length > 0) tipParts.push(`${spaceTerminals.length} ${spaceTerminals.length === 1 ? "terminal" : "terminals"}`);
+    if (w.active && totalItems > 0) tipParts.push("click to view");
     return railCell(h_flex()
       .id(`space-${w.id}`)
       .relative()
@@ -691,7 +694,7 @@ export class SpaceList {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_mouse_down("left", (e, cx) => {
         if (w.active) {
-          if (summary.count > 0) {
+          if (totalItems > 0) {
             cx.stop_propagation();
             onOpenSpaceFlyout?.(w.id, railFlyoutAt(e));
           }

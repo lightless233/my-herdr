@@ -120,7 +120,8 @@ export default class UnifiedSide extends View {
 
   openSpaceFlyout(spaceId, at, agentData, m) {
     const kids = agentData.bySpace.get(spaceId) ?? [];
-    if (!kids.length) return;
+    const terms = agentData.terminalsBySpace?.get(spaceId) ?? [];
+    if (!kids.length && !terms.length) return;
     const helperRows = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
     const extra = agentData.extraRowsFor?.(spaceId) ?? 0;
     openOverlay({
@@ -128,7 +129,7 @@ export default class UnifiedSide extends View {
       kind: "popup",
       at,
       width: RAIL.flyoutW,
-      height: flyoutHeight(kids.length + helperRows + extra, m, true),
+      height: flyoutHeight(kids.length + helperRows + extra + terms.length, m, true),
       props: { flyout: "space", space: spaceId },
     });
   }
@@ -180,15 +181,20 @@ export default class UnifiedSide extends View {
       const colors = shared("space.colors") ?? {};
       const fill = markFill(t, colors[space.id]);
       const kids = agentData.bySpace.get(space.id) ?? [];
+      const terms = agentData.terminalsBySpace?.get(space.id) ?? [];
       const helperCount = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
       header = h_flex().h(38).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
         .child(spaceBadge(space, t, fill, { active: true }))
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).child(space.name))
         .when(Boolean(space.machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(space.machine)));
-      bodyRows = kids.length
+      bodyRows = (kids.length || terms.length)
         ? this.agents.treeRowsForItems(t, kids, agentData, m, 0, { onActivate: close, rootIndent: 10, spaceId: space.id })
-        : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No running agents")];
-      const countText = `${kids.length} ${kids.length === 1 ? "agent" : "agents"}${helperCount ? ` · ${helperCount} ${helperCount === 1 ? "helper" : "helpers"}` : ""}`;
+        : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No open terminals")];
+      const countText = [
+        kids.length ? `${kids.length} ${kids.length === 1 ? "agent" : "agents"}` : "",
+        helperCount ? `${helperCount} ${helperCount === 1 ? "helper" : "helpers"}` : "",
+        terms.length ? `${terms.length} ${terms.length === 1 ? "terminal" : "terminals"}` : "",
+      ].filter(Boolean).join(" · ") || "Empty";
       footer = h_flex().h(30).px(12).flex_none().items_center().justify_between().border_t(1).border_color(t.border)
         .text_size(m.hint).text_color(t.dim)
         .child(countText)
