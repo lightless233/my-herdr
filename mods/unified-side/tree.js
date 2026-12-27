@@ -117,13 +117,7 @@ def extract_user_text(raw):
 
 def parse_transcript(sid):
     path = os.path.join(BRAIN_DIR, sid, ".system_generated", "logs", "transcript.jsonl")
-    if not os.path.isfile(path):
-        return {
-            "hasTranscript": False,
-            "minStepIndex": None,
-            "maxStepIndex": None,
-            "turns": [],
-        }
+    unavailable = {"hasTranscript": False, "minStepIndex": None, "maxStepIndex": None, "turns": []}
     turns = []
     cur = None
     min_step = None
@@ -181,8 +175,10 @@ def parse_transcript(sid):
                             cur["replyStep"] = step
                         cur["replyPreview"] = clean_text(content, 200)
                         cur["replyAt"] = row.get("created_at") or cur["createdAt"]
-    except Exception:
-        pass
+    except FileNotFoundError:
+        return unavailable
+    except Exception as exc:
+        return {**unavailable, "transcriptError": str(exc)[:180]}
     return {
         "hasTranscript": True,
         "minStepIndex": min_step,
@@ -213,9 +209,12 @@ def query_summaries(sids):
     return res
 
 try:
-    edges = json.loads(edges_json) if edges_json else {}
-    if not isinstance(edges, dict):
-        edges = {}
+    raw_edges = json.loads(edges_json) if edges_json else {}
+    edges = {}
+    for cid, edge in raw_edges.items():
+        parent = edge.get("parentId") if isinstance(edge, dict) else edge
+        if isinstance(parent, str) and parent:
+            edges[cid] = parent
 except Exception:
     edges = {}
 
@@ -239,7 +238,7 @@ for pair in live_pids:
 
 # Resolve target sessionId
 target_sid = ""
-if known_sid and (has_conv_db(known_sid) or known_sid in edges or any(isinstance(e, dict) and e.get("parentId") == known_sid for e in edges.values())):
+if known_sid and (has_conv_db(known_sid) or known_sid in edges or known_sid in edges.values()):
     target_sid = known_sid
 
 if not target_sid:
@@ -266,8 +265,7 @@ if not target_sid:
 root_sid = target_sid
 seen_up = {root_sid}
 while True:
-    e = edges.get(root_sid)
-    pid = e.get("parentId") if isinstance(e, dict) else None
+    pid = edges.get(root_sid)
     if not pid or pid in seen_up:
         break
     seen_up.add(pid)
@@ -275,9 +273,8 @@ while True:
 
 # Walk DOWN all descendants from root (cycle-safe)
 children_by_parent = {}
-for cid, e in edges.items():
-    if isinstance(e, dict) and e.get("parentId"):
-        children_by_parent.setdefault(e["parentId"], []).append(cid)
+for cid, parent in edges.items():
+    children_by_parent.setdefault(parent, []).append(cid)
 
 family = []
 seen_down = set()
@@ -570,9 +567,9 @@ export function buildUnifiedPiTree(model, { filterMode = "all", query = "", expa
         forkable: Boolean(branch.dbExists),
         messageId: "",
         userPreview: branch.depth > 0 ? `New branch · ${branch.title}` : branch.title,
-        replyPreview: branch.depth > 0 && branch.dbExists
+        replyPreview: branch.disk?.transcriptError || (branch.depth > 0 && branch.dbExists
           ? "Forked here — no new turns yet"
-          : (branch.hasTranscript ? "No turns recorded yet" : "No local transcript on disk"),
+          : (branch.hasTranscript ? "No turns recorded yet" : "No local transcript on disk")),
         createdAt: "",
         toolCount: 0,
         compacted: false,
@@ -921,8 +918,8 @@ export class ForkTree {
     this.loadSeq = 0;
 
     this.targetHome = "";
-    this.rootSid = this.target.rootSid || "";
-    this.targetSid = this.target.knownSid || "";
+    this.rootSid = "";
+    this.targetSid = "";
     this.selectedSid = this.target.selectedSid || this.target.knownSid || "";
     this.selectedTurnKey = null;
 
@@ -984,6 +981,8 @@ export class ForkTree {
     const curFocus = focused();
     for (const term of allTerms) {
       if (term.state !== "live") continue;
+      const tMachine = term.address.includes("/") ? term.address.split("/")[0] : null;
+      if (tMachine !== (ctx.machine ?? null)) continue;
       const agent = agentByAddr.get(term.address) ?? null;
       const pane = paneByTerm.get(term.address) ?? null;
       if (appKeyFor(agent, pane, term) !== "antigravity") continue;
@@ -1005,9 +1004,15 @@ export class ForkTree {
         curFocus && (
           (pane?.pane && curFocus.pane === pane.pane)
           || (curFocus.terminal && curFocus.terminal === term.address)
-          || (pane?.tab && curFocus.tab === pane.tab && (!space?.id || curFocus.space === space.id))
+          || (!pane?.pane && !curFocus.pane && !curFocus.terminal
+            && curFocus.tab === (pane?.tab ?? agent?.tab) && (!space?.id || curFocus.space === space.id))
         ),
       );
+
+      const previous = liveBySid.get(sid);
+      if (previous && term.address !== ctx.termAddr) {
+        if (previous.address === ctx.termAddr || previous.focused || !isCurrent) continue;
+      }
 
       liveBySid.set(sid, {
         sid,
@@ -1016,7 +1021,7 @@ export class ForkTree {
         tab: pane?.tab ?? agent?.tab ?? null,
         spaceId: space?.id ?? null,
         spaceName: space?.name ?? agent?.space_name ?? "",
-        machine: space?.machine ?? (term.address.includes("/") ? term.address.split("/")[0] : null),
+        machine: space?.machine ?? tMachine,
         cwd: term.foreground?.cwd || pane?.cwd || term.cwd || "",
         status: agent?.status ?? pane?.status ?? term.status ?? "idle",
         title: manualTitle || sessionTitle || "",
@@ -1031,9 +1036,13 @@ export class ForkTree {
     const seq = ++this.loadSeq;
     const ctx = this.resolveContext();
     const { term, machine } = ctx;
-    const store = readForkStore();
+    const compactEdges = {};
+    for (const [childId, edge] of Object.entries(readForkStore().edges)) {
+      if ((edge?.machine ?? null) !== (machine ?? null)) continue;
+      if (typeof edge?.parentId === "string" && edge.parentId) compactEdges[childId] = edge.parentId;
+    }
 
-    const knownSidRaw = opts.knownSid || this.selectedSid || this.targetSid || this.target.knownSid || "";
+    const knownSidRaw = opts.knownSid || this.selectedSid || this.targetSid || this.target.knownSid || this.target.rootSid || "";
     const knownSid = SAFE_SID.test(knownSidRaw) ? knownSidRaw : "";
     const argvSidRaw = sessionIdFromArgv(term?.foreground?.argv) || sessionIdFromArgv(term?.argv);
     const argvSid = SAFE_SID.test(argvSidRaw) ? argvSidRaw : "";
@@ -1074,7 +1083,7 @@ export class ForkTree {
             labelSid,
             labelApp,
             fgPid,
-            JSON.stringify(store.edges),
+            JSON.stringify(compactEdges),
             JSON.stringify(livePids),
           ],
           { on: machine, timeout: 10000 },
@@ -1649,7 +1658,10 @@ export class ForkTree {
     };
 
     const bodyChildren = [];
-    if (!node.hasTranscript && timeline.items.length === 0) {
+    if (node.disk?.transcriptError) {
+      bodyChildren.push(div().px(12).py(8).text_size(12).text_color(t.blocked)
+        .child(`Cannot read transcript: ${node.disk.transcriptError}`));
+    } else if (!node.hasTranscript && timeline.items.length === 0) {
       bodyChildren.push(
         v_flex().p(16).gap(6).rounded(10).border_1().border_color(t.border).bg(t.surface)
           .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Turn history unavailable on disk"))
@@ -1662,7 +1674,8 @@ export class ForkTree {
           .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("No turns recorded yet"))
           .child(div().text_size(12).text_color(t.muted).child("Send a message in this conversation, then click Refresh to inspect its turns.")),
       );
-    } else {
+    }
+    if (timeline.items.length) {
       for (const item of timeline.items) {
         if (item.kind === "divider") {
           bodyChildren.push(
@@ -1872,6 +1885,12 @@ export class ForkTree {
         }
       })
       .child(this.renderHeader(t, model))
+      .when(this.loadState === "error" && model.rows.length > 0, el => el.child(
+        h_flex().h(34).px(14).gap(8).flex_none().items_center().bg(t.chrome)
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.blocked)
+            .tooltip(this.loadError).child(`Showing previous snapshot · Refresh failed: ${this.loadError}`))
+          .child(this.actionBtn(t, "tree-retry", "Retry", false, false, (_e, cx) => this.load(cx))),
+      ))
       .child(body);
   }
 }

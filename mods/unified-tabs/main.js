@@ -30,12 +30,12 @@ function cachedSessionTitle(cache, addr, sid) {
 // A tab Herdr named (unnamed, or after its program) follows its agent's session
 // title (hook label -> live working report -> cached session -> OSC title),
 // while keeping any manual name the person gave.
-function label(tab, lead, termsByAddr, sessionCache) {
+function label(tab, lead, termsByAddr, sessionCache, singlePane = true) {
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
+  if (singlePane && lead?.name?.trim()) return lead.name.trim();
+  if (tab.named && (!lead?.program?.agent || tab.name !== prog)) return tab.name;
   if (!lead?.program?.agent) return base;
-  if (lead.name?.trim()) return lead.name.trim();
-  if (tab.named && tab.name !== prog) return tab.name;
   const term = lead.terminal ? termsByAddr.get(lead.terminal) : null;
   const sid = term?.labels?.["herdr.session_id"]?.trim() || "";
   const sessionTitle = term?.labels?.["herdr.session_title"]?.trim()
@@ -242,13 +242,15 @@ export default class Tabs extends View {
         cx.notify();
       })
       .children(tabs.map((tab, i) => {
-        const lead = allPanes.find(p => p.tab === tab.id && p.program?.agent) ?? allPanes.find(p => p.tab === tab.id);
+        const tabPanes = allPanes.filter(p => p.tab === tab.id);
+        const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
+        const singlePane = tabPanes.length === 1;
         const program = lead?.program;
         return h_flex().id(`hidden-tab-${tab.id}`).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
           .text_color(t.foreground).when(i === this.menu.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
           .on_click(() => pick(tab))
           .child(div().size(14).flex_none().when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14))))
-          .child(div().flex_1().min_w(0).truncate().child(label(tab, lead, termsByAddr, sessionCache)))
+          .child(div().flex_1().min_w(0).truncate().child(label(tab, lead, termsByAddr, sessionCache, singlePane)))
           .when(tab.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
           .when(tab.status === "blocked" || tab.status === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])));
       }));
@@ -311,9 +313,11 @@ export default class Tabs extends View {
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/unified-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
-      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
+      const tabPanes = allPanes.filter(p => p.tab === c.id);
+      const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
+      const singlePane = tabPanes.length === 1;
       const program = lead?.program;
-      const name = label(c, lead, termsByAddr, sessionCache);
+      const name = label(c, lead, termsByAddr, sessionCache, singlePane);
       const programSheet = c.active && sheetColor;
       const ink = c.active ? sheetInk ?? t.foreground : t.muted;
       const squeeze = c.active && narrowTab;
@@ -322,7 +326,13 @@ export default class Tabs extends View {
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+        .on_mouse_down("left", (e, cx) => {
+          cx.stop_propagation();
+          this.pressed = c.id;
+          if (e.click_count !== 2) return;
+          if (singlePane && lead?.pane && lead.name?.trim()) run("pane.rename", { pane: lead.pane });
+          else run("tab.rename", { id: c.id });
+        })
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });

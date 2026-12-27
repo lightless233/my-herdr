@@ -267,6 +267,12 @@ export class SidebarMenu {
       this.options = { ...this.options, pane: agent.pane, tab: agent.tab, space: agent.space };
       return this.agentItems();
     }
+    const pane = panes().find(p => p.terminal === terminal);
+    if (pane) {
+      const owner = spaces().find(s => s.tabs.some(tab => tab.id === pane.tab));
+      this.options = { ...this.options, pane: pane.pane, tab: pane.tab, space: owner?.id ?? space };
+      return this.terminalItems();
+    }
     const term = terminals().find(t => t.address === terminal);
     const name = term?.name || term?.template || term?.program?.name || terminal;
     const close = () => closeOverlay(props().overlay);

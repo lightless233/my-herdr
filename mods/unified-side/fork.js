@@ -173,31 +173,50 @@ def latest_completed_step_id(sid):
         return ""
     return f"step-{last}" if last is not None else ""
 
+# Both calls share one ACP stream, including data read past a response.
+stdout_buf = bytearray()
+stderr_tail = bytearray()
+
 def rpc_call(proc, req_id, method, params, timeout):
     msg = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-    proc.stdin.write(json.dumps(msg) + "\n")
-    proc.stdin.flush()
+    proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = None if proc.stderr.closed else proc.stderr.fileno()
     deadline = time.monotonic() + timeout
     while True:
+        newline = stdout_buf.find(b"\n")
+        if newline >= 0:
+            line = stdout_buf[:newline]
+            del stdout_buf[:newline + 1]
+            try:
+                data = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if (isinstance(data, dict) and data.get("id") == req_id
+                    and "method" not in data and ("result" in data or "error" in data)):
+                return data
+            continue
+
         rem = deadline - time.monotonic()
         if rem <= 0:
-            raise TimeoutError(f"ACP {method} timed out after {int(timeout)}s")
-        r, _, _ = select.select([proc.stdout], [], [], rem)
-        if not r:
-            continue
-        line = proc.stdout.readline()
-        if not line:
-            err_tail = (proc.stderr.read() or "").strip()
-            raise RuntimeError(f"agy acp exited during {method}: {err_tail[:220] or 'unexpected EOF'}")
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if data.get("id") == req_id:
-            return data
+            detail = stderr_tail.decode("utf-8", errors="replace").strip()[-220:]
+            raise TimeoutError(f"ACP {method} timed out after {int(timeout)}s" + (f": {detail}" if detail else ""))
+        fds = [stdout_fd] if stderr_fd is None else [stdout_fd, stderr_fd]
+        ready, _, _ = select.select(fds, [], [], rem)
+        if stderr_fd in ready:
+            chunk = os.read(stderr_fd, 4096)
+            if chunk:
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-4096]
+            else:
+                proc.stderr.close()
+                stderr_fd = None
+        if stdout_fd in ready:
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                detail = stderr_tail.decode("utf-8", errors="replace").strip()[-220:]
+                raise RuntimeError(f"agy acp exited during {method}: {detail or 'unexpected EOF'}")
+            stdout_buf.extend(chunk)
 
 if fork_msg_id and not re.match(r"^step-[0-9]{1,8}$", fork_msg_id):
     emit_err("BAD_MSG_ID", f"Invalid fork messageId: {fork_msg_id}")
@@ -212,8 +231,7 @@ try:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        bufsize=0,
         cwd=fork_cwd,
     )
     init_res = rpc_call(proc, 1, "initialize", {
@@ -382,7 +400,7 @@ export async function runAgyFork({
   const res = await exec(
     "sh",
     ["-c", AGY_FORK_SCRIPT, "_", agyBin || "agy", safeArgvSid, safeLabelSid, labelApp || "", safeFgPid, cwd || "", safeMsgId],
-    { on: machine, cwd: cwd || undefined, timeout: 28000 },
+    { on: machine, cwd: cwd || undefined, timeout: 40000 },
   );
   if (res.code !== 0) {
     throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());

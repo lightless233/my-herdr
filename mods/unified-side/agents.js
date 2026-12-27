@@ -104,25 +104,16 @@ function syncSessionTitles(all, persist) {
     const prev = cache[term.address];
     const prevTitle = typeof prev === "string" ? prev : prev?.title || "";
     const prevSid = typeof prev === "string" ? "" : prev?.sid || "";
-    if (fromLabel) {
-      if (prevTitle !== fromLabel || prevSid !== sid) {
-        cache[term.address] = { title: fromLabel, sid };
-        dirty = true;
-      }
-      continue;
-    }
-    if ((sid && prevSid && prevSid !== sid) || (term.turn === 0 && prevTitle)) {
+    const title = fromLabel || (term.report?.state === "working" ? term.report.msg?.trim() : "");
+    if (title) {
+      if (prevTitle === title && prevSid === sid) continue;
+      cache[term.address] = { title, sid };
+    } else if (prev !== undefined && ((sid && prevSid && prevSid !== sid) || term.turn === 0)) {
       delete cache[term.address];
-      dirty = true;
+    } else {
       continue;
     }
-    if (term.report?.state === "working") {
-      const msg = term.report?.msg?.trim();
-      if (msg && (prevTitle !== msg || prevSid !== sid)) {
-        cache[term.address] = { title: msg, sid };
-        dirty = true;
-      }
-    }
+    dirty = true;
   }
   for (const addr of Object.keys(cache)) {
     if (!liveAddrs.has(addr)) {
@@ -134,46 +125,45 @@ function syncSessionTitles(all, persist) {
   return cache;
 }
 
-function labelsFor(list, all, sessionCache) {
+function labelsFor(list, all, sessionCache, allPanes = panes()) {
   const byAddr = new Map(all.map(t => [t.address, t]));
-  const leads = new Map();
-  for (const pane of panes()) {
-    if (!pane.terminal) continue;
-    const lead = leads.get(pane.tab);
-    if (!lead || (!lead.program?.agent && (pane.program?.agent || (!lead.focused && pane.focused)))) leads.set(pane.tab, pane);
+  const paneById = new Map();
+  const paneCountByTab = new Map();
+  for (const pane of allPanes) {
+    paneById.set(pane.pane, pane);
+    paneCountByTab.set(pane.tab, (paneCountByTab.get(pane.tab) ?? 0) + 1);
   }
   const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-  const counts = new Map();
-  for (const a of list) counts.set(a.tab, (counts.get(a.tab) ?? 0) + 1);
   const labels = new Map();
   const seen = new Map();
   for (const a of list) {
     const tab = tabs.get(a.tab);
-    const many = counts.get(a.tab) > 1;
-    const lead = many ? a : leads.get(a.tab);
-    const addr = lead?.terminal ?? lead?.address ?? a.address;
+    const pane = a.pane ? paneById.get(a.pane) : null;
+    const addr = a.address;
     const term = byAddr.get(addr);
-    const program = lead?.program?.name ?? a.program?.name;
-    const manualPane = (lead?.name ?? a.pane_name)?.trim();
-    const manualTab = tab && tab.named && tab.name !== program ? tab.name : "";
+    const program = a.program?.name ?? pane?.program?.name;
+    const manualPane = (a.pane_name ?? pane?.name)?.trim();
+    const singlePane = (paneCountByTab.get(a.tab) ?? 1) === 1;
+    const manualTab = singlePane && tab?.named && tab.name !== program ? tab.name : "";
     const sid = term?.labels?.["herdr.session_id"]?.trim() || "";
     const sessionTitle = term?.labels?.["herdr.session_title"]?.trim()
       || (term?.report?.state === "working" ? term.report?.msg?.trim() : "")
       || cachedSessionTitle(sessionCache, addr, sid)
       || "";
-    const live = clean(lead?.title);
-    const path = /^[~/]|^[A-Za-z]:\\/.test((lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+    const rawTitle = pane?.title ?? a.title;
+    const live = clean(rawTitle);
+    const path = /^[~/]|^[A-Za-z]:\\/.test((rawTitle ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
     const telling = live
       && live !== addr
       && live !== program
       && !path
       && !live.includes("@")
-      && live.toLowerCase() !== lead?.program?.key
+      && live.toLowerCase() !== (a.program?.key ?? pane?.program?.key)
       && !isCommandShellTitle(live, term);
 
     let label = "";
     if (manualPane) label = manualPane;
-    else if (manualTab && !many) label = manualTab;
+    else if (manualTab) label = manualTab;
     else if (sessionTitle) label = sessionTitle;
     else if (telling) label = live;
     else label = program || tab?.name || a.title || "";
@@ -721,8 +711,8 @@ export class AgentList {
 
     setAgentOrder(ordered.map(({ agent }) => agent.address));
 
-    const titles = labelsFor(ordered.map(({ agent }) => agent), all, sessionCache);
-    const shown = focused()?.agent;
+    const titles = labelsFor(ordered.map(({ agent }) => agent), all, sessionCache, allPanes);
+    const curFocus = focused();
     const needsCount = top.filter(item => item.state === "blocked").length;
 
     return {
@@ -730,7 +720,9 @@ export class AgentList {
       listed,
       helpers,
       titles,
-      shown,
+      shown: curFocus?.agent,
+      paneByTerm,
+      curFocus,
       bySpace,
       terminalsBySpace,
       forestBySpace,
@@ -952,8 +944,10 @@ export class AgentList {
         .child(`${count} closed ${count === 1 ? "branch" : "branches"} · Show tree`));
   }
 
-  helperRow(t, parent, kid, shown, listed, leadLines, baseIndent, m, rootIndent = null, onActivate = null, hasSiblingsAfter = false) {
+  helperRow(t, parent, kid, { shown, listed, paneByTerm, curFocus }, leadLines, baseIndent, m, rootIndent = null, onActivate = null, hasSiblingsAfter = false) {
     const { terminal: k, status, lines } = kid;
+    const helperPane = paneByTerm.get(k.address);
+    const isFocused = k.address === shown || Boolean(helperPane?.focused) || curFocus?.terminal === k.address;
     const slotW = Math.max(14, m.subIcon);
     const pic = appIcon(k.program, Math.max(10, m.subIcon - 2), t);
     const styledLines = lines.map((ch, idx) => {
@@ -967,7 +961,7 @@ export class AgentList {
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     return h_flex()
-      .id(`helper-${parent}-${k.address}`)
+      .id(`helper-${parent.address}-${k.address}`)
       .h(m.helperRowH)
       .pl(treeIndent)
       .pr(8)
@@ -975,11 +969,12 @@ export class AgentList {
       .rounded(7)
       .flex_none()
       .items_center()
-      .when(k.address === shown, el => el.bg(t.selected))
+      .when(isFocused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover))
       .cursor_pointer()
       .on_click(() => {
-        run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
+        if (helperPane?.pane) run("pane.focus", { pane: helperPane.pane });
+        else run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address });
         onActivate?.();
       })
       .on_mouse_down("right", (_e, cx) => {
@@ -989,7 +984,10 @@ export class AgentList {
           mod: "unified-side",
           kind: "popup",
           width: 216,
-          props: { menu: "helper", terminal: k.address },
+          props: {
+            menu: "helper", terminal: k.address, pane: helperPane?.pane ?? null,
+            tab: helperPane?.tab ?? null, space: parent.space,
+          },
         });
       })
       .child(h_flex().flex_none().items_center()
@@ -998,7 +996,7 @@ export class AgentList {
           h_flex().w(slotW).h(m.helperRowH).pl(3).flex_none().items_center().justify_center().opacity(0.65).child(pic),
         )))
       .child(div().flex_1().min_w(0).truncate().text_size(m.sub)
-        .text_color(k.address === shown ? t.foreground : t.dim)
+        .text_color(isFocused ? t.foreground : t.dim)
         .child(k.name || k.template || k.program?.name || k.address))
       .child(mark(t, status, false, m));
   }
@@ -1138,7 +1136,7 @@ export class AgentList {
         if (!folded && kids.length) {
           const siblingsAfterHelpers = hasForkKids || hasClosedRow;
           for (const k of kids) {
-            out.push(this.helperRow(t, a.address, k, data.shown, data.listed, nextLead, baseIndent, m, rootIndent, onActivate, siblingsAfterHelpers));
+            out.push(this.helperRow(t, a, k, data, nextLead, baseIndent, m, rootIndent, onActivate, siblingsAfterHelpers));
           }
         }
       }
