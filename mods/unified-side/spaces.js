@@ -7,7 +7,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 import { mark, railCountBadge, railStatusBadge, summarizeSpaceAgents, urgency } from "./agents.js";
-import { RAIL, railFlyoutAt, sidebarMetrics } from "./sidebar.js";
+import { DEFAULT_SIDEBAR_WIDTH, RAIL, railFlyoutAt, sidebarMetrics } from "./sidebar.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -36,7 +36,9 @@ const RAIL_CELL = RAIL.cellW;
 // A space's name and its git tail never shrink below this, so a short one ("api")
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
-const railCell = (el) => h_flex().relative().w_full().flex_none().justify_center().child(el);
+const railCell = (el, ...extras) => h_flex().w_full().flex_none().justify_center().child(
+  h_flex().relative().w(RAIL.slotW).flex_none().justify_center().child(el).children(extras.filter(Boolean)),
+);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // A repo's name from its git folder: the folder holding .git, a bare repo's own
 // name, or the folder holding a hidden bare repo (<project>/.bare).
@@ -417,7 +419,7 @@ export class SpaceList {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout = null) {
+  grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout = null, width = DEFAULT_SIDEBAR_WIDTH) {
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const drawWithAgents = (r, prevHadKids) => {
@@ -427,9 +429,9 @@ export class SpaceList {
       const hasKids = kids.length > 0 || terms.length > 0;
       if (collapsed) return { rows: [this.compact(r, t, fill, kids, terms, onOpenSpaceFlyout)], hadKids: false };
       const expandedKids = hasKids && !this.foldedSpaces.has(r.w.id) && Boolean(agentList);
-      const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, terms, prevHadKids, expandedKids);
+      const spaceRow = this.row(r, t, fill, fromIndex, sp, m, kids, terms, prevHadKids, expandedKids, width);
       if (!expandedKids) return { rows: [spaceRow], hadKids: false };
-      const childRows = agentList.treeRowsForItems(t, kids, agentData, m, r.tree ? 22 : 0, { spaceId: r.w.id });
+      const childRows = agentList.treeRowsForItems(t, kids, agentData, m, r.tree ? 22 : 0, { spaceId: r.w.id, width });
       return { rows: [spaceRow, ...childRows], hadKids: true };
     };
     this.activeAt = -1;
@@ -478,7 +480,7 @@ export class SpaceList {
           .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
         .when(!collapsed, el => el.child(icon))
         .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(machineName), el => el.child(badge))))
-        .when(!collapsed, el => el.child(div().flex_1().truncate().child(machineName ?? "This computer"))
+        .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(machineName ?? "This computer"))
           .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))))
           .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
             .child(div().max_w(140).truncate().child(repair?.error || "rebuilt ·"))
@@ -567,8 +569,9 @@ export class SpaceList {
     });
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp, m, spaceAgents = [], spaceTerminals = [], topGap = false, expandedKids = false) {
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, m, spaceAgents = [], spaceTerminals = [], topGap = false, expandedKids = false, width = DEFAULT_SIDEBAR_WIDTH) {
     const on = w.active;
+    const compactRow = width < 190;
     const hovered = this.hoveredSpace === w.id;
     const childFocused = expandedKids && (spaceAgents.some(x => x.agent.focused) || spaceTerminals.some(x => x.pane.focused));
     const emoji = EMOJI.exec(w.name)?.[0];
@@ -649,10 +652,10 @@ export class SpaceList {
           .when(!tree && letters, el => el.child(letterMark(w.name, fill, m.letterBox, m.badge)))
           .when(!tree && !letters, el => el.child(h_flex().w(m.icon).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(m.base).child(emoji) : div().size(m.dot).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().font_medium()
+          .child(div().when(!compactRow, el => el.flex_initial().min_w(SIDE_MIN)).when(compactRow, el => el.flex_1().min_w(0)).truncate().font_medium()
             .text_color(on ? t.foreground : t.muted)
             .child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t, m) : div().flex_1())
+          .when(!compactRow, el => el.child(g ? this.gitTail(g, tree, w.name, t, m) : div().flex_1()))
           .when(hasChildren && folded, el => el.child(h_flex().flex_none().items_center().gap(4)
             .child(div().text_size(m.sub).text_color(t.dim).child(String(totalChildren)))
             .when(Boolean(topStatus) && topStatus !== "idle", s => s.child(mark(t, topStatus, true, m)))))
@@ -681,42 +684,40 @@ export class SpaceList {
     if (summary.count > 0) tipParts.push(`${summary.count} ${summary.count === 1 ? "agent" : "agents"}`);
     if (spaceTerminals.length > 0) tipParts.push(`${spaceTerminals.length} ${spaceTerminals.length === 1 ? "terminal" : "terminals"}`);
     if (w.active && totalItems > 0) tipParts.push("click to view");
-    return railCell(h_flex()
-      .id(`space-${w.id}`)
-      .relative()
-      .w(RAIL.cellW)
-      .h(RAIL.cellH)
-      .rounded(7)
-      .justify_center()
-      .items_center()
-      .cursor_pointer()
-      .when(w.active, (el) => el.bg(t.selected))
-      .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
-      .on_mouse_down("left", (e, cx) => {
-        if (w.active) {
-          if (totalItems > 0) {
-            cx.stop_propagation();
-            onOpenSpaceFlyout?.(w.id, railFlyoutAt(e));
+    return railCell(
+      h_flex()
+        .id(`space-${w.id}`)
+        .relative()
+        .w(RAIL.cellW)
+        .h(RAIL.cellH)
+        .rounded(7)
+        .justify_center()
+        .items_center()
+        .cursor_pointer()
+        .when(w.active, (el) => el.bg(t.selected))
+        .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_mouse_down("left", (e, cx) => {
+          if (w.active) {
+            if (totalItems > 0) {
+              cx.stop_propagation();
+              onOpenSpaceFlyout?.(w.id, railFlyoutAt(e));
+            }
+            return;
           }
-          return;
-        }
-        run("space.select", { id: w.id });
-      })
-      .on_mouse_down("right", () => this.menu(w))
-      .tooltip(tipParts.join(" · "))
-      .child(spaceBadge(w, t, fill, { active: w.active }))
-      .when(Boolean(countBadge), (el) => el.child(countBadge))
-      .when(Boolean(statusBadge), (el) => el.child(statusBadge)))
-      .when(w.active, (el) => el.child(
-        div().absolute().left(1).top(8).h(18).w(3).rounded(2).bg(t.accent),
-      ))
-      .when(Boolean(tree), (el) => el.child(
-        div().absolute().left(w.active ? 5 : 4).top(-2).w(4).h(19)
-          .border_l(1.5).border_b(1.5).border_color(t.border).rounded_bl(3),
-      ));
+          run("space.select", { id: w.id });
+        })
+        .on_mouse_down("right", () => this.menu(w))
+        .tooltip(tipParts.join(" · "))
+        .child(spaceBadge(w, t, fill, { active: w.active }))
+        .when(Boolean(countBadge), (el) => el.child(countBadge))
+        .when(Boolean(statusBadge), (el) => el.child(statusBadge)),
+      w.active ? div().absolute().left(1).top(8).h(18).w(3).rounded(2).bg(t.accent) : null,
+      tree ? div().absolute().left(w.active ? 5 : 4).top(-2).w(4).h(19)
+        .border_l(1.5).border_b(1.5).border_color(t.border).rounded_bl(3) : null,
+    );
   }
 
-  rows(t, collapsed, sp, agentList = null, agentData = null, m = sidebarMetrics(), onOpenSpaceFlyout = null) {
+  rows(t, collapsed, sp, agentList = null, agentData = null, m = sidebarMetrics(), onOpenSpaceFlyout = null, width = DEFAULT_SIDEBAR_WIDTH) {
     const ms = machines();
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
@@ -740,11 +741,11 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    const out = this.grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout);
+    const out = this.grouped(t, collapsed, sp, ms, colors, agentList, agentData, m, onOpenSpaceFlyout, width);
     if (!collapsed && agentList && agentData?.orphans?.length) {
       out.push(
         h_flex().id("orphan-agents-head").mt(6).h(Math.max(20, m.headH - 4)).px(8).items_center().text_size(m.sub).font_medium().text_color(t.dim).child("Other agents"),
-        ...agentList.treeRowsForItems(t, agentData.orphans, agentData, m, 0),
+        ...agentList.treeRowsForItems(t, agentData.orphans, agentData, m, 0, { width }),
       );
     }
     return out;

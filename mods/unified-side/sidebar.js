@@ -2,14 +2,31 @@ import { layout, layoutOptions, run, setShared, settings, shared, window } from 
 
 export const SIDEBAR = { id: "sidebar" };
 export const DEFAULT_SIDEBAR_WIDTH = 280;
-export const expanded = width => typeof width === "number" && width >= 220;
+export const MIN_EXPANDED_WIDTH = 150;
 export const railWidth = () => window()?.platform === "macos" ? 76 : 44;
+export const collapseThreshold = () => window()?.platform === "macos" ? 110 : 85;
+export const expanded = width => typeof width === "number" && width >= collapseThreshold();
+export const validExpanded = width => typeof width === "number" && width >= MIN_EXPANDED_WIDTH;
 export const sidebarMode = () => layoutOptions().sidebar_button === "hide" ? "hide" : "rail";
 export const sidebarWidthKey = (name = shared("layout")) => JSON.stringify(["sidebar.width", name]);
 export const resizeSidebar = px => run("layout.resize", { ...SIDEBAR, px });
 
+export function deadZoneSnapForWidth(width, hidden = false) {
+  if (hidden || typeof width !== "number") return null;
+  const rail = railWidth();
+  if (width >= MIN_EXPANDED_WIDTH || width === rail) return null;
+  return expanded(width) ? MIN_EXPANDED_WIDTH : rail;
+}
+
+export function deadZoneSnapTarget(sidebar, liveWidth = null) {
+  if (!sidebar || sidebar.hidden) return null;
+  const width = typeof liveWidth === "number" ? liveWidth : sidebar.size?.px;
+  return deadZoneSnapForWidth(width, Boolean(sidebar.hidden));
+}
+
 // Fixed compact geometry for the collapsed rail (independent of sidebar_font_size).
 export const RAIL = {
+  slotW: 44,
   cellW: 32,
   cellH: 34,
   btnSize: 26,
@@ -71,15 +88,15 @@ export const hideSidebar = () => { run("layout.hide", SIDEBAR); run("layout.show
 export const showSidebar = () => { run("layout.show", SIDEBAR); run("layout.hide", MARGIN); };
 
 export function rememberWidth(root, sidebar) {
-  if (!sidebar || (!sidebar.hidden && expanded(sidebar.size?.px))) return;
+  if (!sidebar || (!sidebar.hidden && validExpanded(sidebar.size?.px))) return;
   const key = sidebarWidthKey();
-  if (expanded(shared(key))) return;
+  if (validExpanded(shared(key))) return;
   const source = root?.cloned_from?.name;
   const inherited = [
     sidebar.size?.px,
     source ? shared(sidebarWidthKey(source)) : null,
     shared("sidebar.width"),
-  ].find(expanded);
+  ].find(validExpanded);
   if (inherited !== undefined) setShared(key, inherited);
 }
 
@@ -100,11 +117,11 @@ export function toggleSidebar() {
   if (sidebar.hidden || !expanded(width)) {
     rememberWidth(root, sidebar);
     const remembered = shared(sidebarWidthKey());
-    resizeSidebar(expanded(width) ? width : expanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
+    resizeSidebar(validExpanded(width) ? width : validExpanded(remembered) ? remembered : DEFAULT_SIDEBAR_WIDTH);
     if (sidebar.hidden) showSidebar();
     return;
   }
-  setShared(sidebarWidthKey(), width);
+  if (validExpanded(width)) setShared(sidebarWidthKey(), width);
   if (sidebarMode() === "hide") hideSidebar();
   else resizeSidebar(railWidth());
 }

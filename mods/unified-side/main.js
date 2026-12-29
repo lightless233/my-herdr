@@ -1,13 +1,16 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
+import { checking, closeOverlay, keys, layout, openOverlay, props, run, settings, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList } from "./agents.js";
 import { AgentDetails } from "./details.js";
 import { ForkRunner } from "./fork.js";
 import { ForkTree } from "./tree.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, markFill, spaceBadge } from "./spaces.js";
-import { RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, sidebarMetrics, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, deadZoneSnapTarget, expanded, validExpanded, findNode, railWidth, resizeSidebar, sidebarMode, sidebarMetrics, sidebarWidthKey, rememberWidth, toggleSidebar } from "./sidebar.js";
+
+const railDivider = (t, my) => h_flex().w_full().flex_none().justify_center().my(my)
+  .child(div().w(24).h(1).bg(t.border));
 
 function flyoutHeight(rowCount, m, hasFooter = false) {
   const header = 38;
@@ -33,6 +36,12 @@ export default class UnifiedSide extends View {
       return;
     }
     this.part = options?.part ?? "unified";
+    this.liveWidth = null;
+    this.leftPressed = false;
+    this.snapTimer = null;
+    this.lastSnappedFrom = null;
+    this.lastExpandedWidth = null;
+    this.observedWidth = null;
     if (this.part === "unified" || this.part === "spaces") {
       this.spaces = new SpaceList(cx, persist);
       this.agents = new AgentList(cx, persist);
@@ -58,17 +67,93 @@ export default class UnifiedSide extends View {
       .when(Boolean(hint) && width >= 210, el => el.child(div().flex_none().text_size(m.hint).child(hint)));
   }
 
+  trackWidth(el, id) {
+    return el.id(id).on_size_change(({ width }, cx) => {
+      const zoom = Number(settings()?.zoom) || 1;
+      const logical = Math.round(width / zoom);
+      if (logical <= 0 || logical === this.liveWidth) return;
+      this.liveWidth = logical;
+      cx.notify();
+    });
+  }
+
+  clearSnapTimer() {
+    if (!this.snapTimer) return;
+    this.snapTimer.cancel();
+    this.snapTimer = null;
+  }
+
+  scheduleSnap(cx, delayMs = 30) {
+    if (checking() || this.leftPressed) return;
+    this.clearSnapTimer();
+    this.snapTimer = cx.timer.after(delayMs, () => {
+      this.snapTimer = null;
+      if (this.leftPressed) return;
+      const sidebar = findNode(layout(), SIDEBAR.id);
+      const cur = typeof this.liveWidth === "number" ? this.liveWidth : sidebar?.size?.px;
+      const target = deadZoneSnapTarget(sidebar, cur);
+      if (target === null) {
+        this.lastSnappedFrom = null;
+        return;
+      }
+      if (this.lastSnappedFrom === cur) return;
+      this.lastSnappedFrom = cur;
+      if (target === railWidth() && validExpanded(this.lastExpandedWidth)) {
+        const key = sidebarWidthKey();
+        if (shared(key) !== this.lastExpandedWidth) setShared(key, this.lastExpandedWidth);
+      }
+      resizeSidebar(target);
+    });
+  }
+
+  observeSidebarWidth(node, width, cx) {
+    if (width !== this.observedWidth) {
+      this.observedWidth = width;
+      if (this.lastSnappedFrom !== width) this.lastSnappedFrom = null;
+    }
+    if (validExpanded(width)) {
+      this.lastExpandedWidth = width;
+      this.clearSnapTimer();
+      return;
+    }
+    if (deadZoneSnapTarget(node, width) === null) {
+      this.clearSnapTimer();
+      return;
+    }
+    if (!this.leftPressed && !this.snapTimer && this.lastSnappedFrom !== width) {
+      this.scheduleSnap(cx, 150);
+    }
+  }
+
   top(t, narrow, mac, width, m) {
     const label = narrow ? "Expand sidebar" : sidebarMode() === "hide" ? "Hide sidebar" : "Fold sidebar";
     const toggle = this.button(t, "sheet-sidebar-toggle", "sidebar", label, toggleSidebar);
     const hasLights = mac && !window()?.fullscreen;
+    const withSnap = el => this.trackWidth(el, "sidebar-top-bar")
+      .on_window_mouse_move((e, cx) => {
+        const down = e.pressed_button === "left";
+        if (down) {
+          this.leftPressed = true;
+          this.clearSnapTimer();
+        } else if (this.leftPressed) {
+          this.leftPressed = false;
+          this.lastSnappedFrom = null;
+          this.scheduleSnap(cx, 30);
+        }
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        this.leftPressed = false;
+        this.lastSnappedFrom = null;
+        this.scheduleSnap(cx, 30);
+      });
+
     if (narrow) {
-      const rail = h_flex().size_full().justify_center();
+      const rail = withSnap(h_flex().size_full().justify_center());
       return hasLights && window()?.titlebar === "none" ? rail : rail.pt(11).items_center().child(toggle);
     }
 
-    if (hasLights) return h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle);
-    return h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width, m)).child(toggle);
+    if (hasLights) return withSnap(h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle));
+    return withSnap(h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width, m)).child(toggle));
   }
 
   heading(t, title, m, narrow = false) {
@@ -84,22 +169,22 @@ export default class UnifiedSide extends View {
     const { app, mode } = updates();
     const hasUpdate = Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading)));
     if (narrow) {
-      const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"), null, RAIL.footIcon)
+      const settingsBtn = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"), null, RAIL.footIcon)
         .w(RAIL.footBtnW).relative()
         .when(hasUpdate, el => el.child(div().absolute().top(3).right(2).size(5).rounded_full().bg(t.accent)));
-      return h_flex().size_full().gap(2).items_center().justify_center()
+      return this.trackWidth(h_flex().size_full().gap(2).items_center().justify_center(), "sidebar-foot-bar")
         .child(this.button(t, "sheet-machines", machine ? "server" : "monitor", label, openMachines, null, RAIL.footIcon).w(RAIL.footBtnW))
-        .child(settings);
+        .child(settingsBtn);
     }
 
-    const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
+    const settingsBtn = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(hasUpdate, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
-    return h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border)
+    return this.trackWidth(h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border), "sidebar-foot-bar")
       .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
         .text_size(m.search).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
         .child(icon(machine ? "server" : "monitor", m.icon))
         .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", m.smIcon + 1)))
-      .child(settings);
+      .child(settingsBtn);
   }
 
   revealSpace() {
@@ -112,10 +197,13 @@ export default class UnifiedSide extends View {
     cx.notify();
   }
 
-  spacesTitle(t, agentData) {
-    return h_flex().gap(6).items_center()
-      .child("Spaces")
-      .when(agentData.totalCount > 0, el => el.child(div().text_color(t.dim).opacity(0.75).child(`· ${agentData.totalCount} ${agentData.totalCount === 1 ? "agent" : "agents"}`)));
+  spacesTitle(t, agentData, width) {
+    return h_flex().min_w(0).gap(6).items_center()
+      .child(div().min_w(0).truncate().child("Spaces"))
+      .when(agentData.totalCount > 0 && width >= 175, el => el.child(
+        div().flex_none().text_color(t.dim).opacity(0.75)
+          .child(`· ${agentData.totalCount} ${agentData.totalCount === 1 ? "agent" : "agents"}`),
+      ));
   }
 
   openSpaceFlyout(spaceId, at, agentData, m) {
@@ -242,8 +330,8 @@ export default class UnifiedSide extends View {
     const agentData = this.agents.prepare(allSpaces);
     const spaceRows = this.spaces.rows(t, narrow, allSpaces, this.agents, agentData, m, (spaceId, at) => {
       this.openSpaceFlyout(spaceId, at, agentData, m);
-    });
-    const spotlight = narrow ? [] : this.agents.spotlightSection(t, agentData, m);
+    }, width);
+    const spotlight = narrow ? [] : this.agents.spotlightSection(t, agentData, m, width);
     const railSpot = narrow ? this.agents.railSpotlight(t, agentData, at => this.openSpotlightFlyout(at, agentData, m)) : [];
     const railOrphan = narrow ? this.agents.railOrphanButton(t, agentData, at => this.openOrphansFlyout(at, agentData, m)) : null;
     const active = allSpaces.find(s => s.active)?.id;
@@ -253,7 +341,7 @@ export default class UnifiedSide extends View {
       this.narrow = narrow;
       this.revealSpace();
     }
-    return v_flex().size_full().min_h(0).text_size(m.base)
+    return this.trackWidth(v_flex().size_full().min_h(0).text_size(m.base), "sidebar-unified-root")
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
@@ -262,9 +350,9 @@ export default class UnifiedSide extends View {
       .when(narrow && railSpot.length > 0, el => el.child(
         v_flex().flex_none().gap(2).pt(2)
           .children(railSpot)
-          .child(div().mx(10).my(4).h(1).flex_none().bg(t.border)),
+          .child(railDivider(t, 4)),
       ))
-      .child(this.heading(t, narrow ? "" : this.spacesTitle(t, agentData), m, narrow).mt(1).mx(narrow ? 0 : 8)
+      .child(this.heading(t, narrow ? "" : this.spacesTitle(t, agentData, width), m, narrow).mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
         .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"), narrow ? null : m)))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8).pb(6)
@@ -278,11 +366,11 @@ export default class UnifiedSide extends View {
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
         .children(spaceRows)
         .when(Boolean(railOrphan), el => el
-          .child(div().mx(10).my(5).h(1).flex_none().bg(t.border))
+          .child(railDivider(t, 5))
           .child(railOrphan)));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     if (this.details) return this.details.render(t);
@@ -292,9 +380,12 @@ export default class UnifiedSide extends View {
     if (this.flyout) return this.renderFlyout(t, m);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
-    const width = node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
+    const width = this.liveWidth ?? node?.size?.px ?? DEFAULT_SIDEBAR_WIDTH;
     const narrow = !expanded(width);
-    if (this.part === "top") rememberWidth(root, node);
+    if (this.part === "top") {
+      rememberWidth(root, node);
+      this.observeSidebarWidth(node, width, cx);
+    }
     switch (this.part) {
       case "top": return this.top(t, narrow, window()?.platform === "macos", width, m);
       case "foot": return this.footer(t, narrow, m);

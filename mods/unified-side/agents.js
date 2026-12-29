@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, hc, home, openOverlay, run, shared, setShared, setAgentOrder, window, layoutOptions } from "herdr";
 import { appKeyFor, normalizeAppTag, sessionIdFromArgv } from "./details.js";
 import { extractAgyLaunchSpec, launchAgyConversation, readForkStore } from "./fork.js";
-import { RAIL, railFlyoutAt } from "./sidebar.js";
+import { DEFAULT_SIDEBAR_WIDTH, RAIL, railFlyoutAt } from "./sidebar.js";
 import { openForkTree } from "./tree.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -750,7 +750,10 @@ export class AgentList {
       famTotal = 1,
       rootSid = "",
       onActivate = null,
+      width = DEFAULT_SIDEBAR_WIDTH,
     } = opts;
+    const compactMark = width < 195;
+    const tightRow = width < 180;
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -820,7 +823,7 @@ export class AgentList {
           .text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground)
           .child(title))
         .when(showSpace && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
-      .when(Boolean(machine), el => el.child(div().text_size(m.tiny).text_color(t.dim).child(machine)))
+      .when(Boolean(machine) && !tightRow, el => el.child(div().text_size(m.tiny).text_color(t.dim).child(machine)))
       .when(!showSpace && forkDepth === 0 && famTotal > 1, el => el.child(
         h_flex().id(`${prefix}-fork-tree-${a.address}`).h(Math.max(15, Math.round(16 * m.scale))).px(4).gap(2).flex_none()
           .items_center().rounded(4).bg(t.accent + "18").text_size(m.tiny).font_semibold().text_color(t.accent)
@@ -851,11 +854,12 @@ export class AgentList {
             this.togglePin(a, cx);
           })
           .child(svg(`mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`).size(m.smIcon))))
-      .when(this.hovered !== hoverKey, el => el.child(div().flex_none().text_size(m.sub).text_color(t.dim).child(duration)))
-      .child(mark(t, showSpace ? (a.status === "blocked" ? "blocked" : a.status) : a.status, false, m));
+      .when(this.hovered !== hoverKey && !tightRow, el => el.child(div().flex_none().text_size(m.sub).text_color(t.dim).child(duration)))
+      .child(mark(t, showSpace ? (a.status === "blocked" ? "blocked" : a.status) : a.status, compactMark, m));
   }
 
-  ghostParentRow(t, ghost, lines, baseIndent, m, rootIndent = null, onActivate = null) {
+  ghostParentRow(t, ghost, lines, baseIndent, m, rootIndent = null, onActivate = null, width = DEFAULT_SIDEBAR_WIDTH) {
+    const tightRow = width < 180;
     const rowH = m.subRowH;
     const slotW = Math.max(14, m.subIcon);
     const chevronSlot = Math.max(14, Math.round(16 * m.scale));
@@ -907,9 +911,9 @@ export class AgentList {
           .child(svg("mods/workspace-chrome/branch.svg").size(Math.max(10, m.chevron - 1)).flex_none())
           .child(String(ghost.famTotal)),
       ))
-      .child(h_flex().h(Math.max(15, Math.round(16 * m.scale))).px(4).flex_none().items_center().rounded(4)
+      .when(!tightRow, el => el.child(h_flex().h(Math.max(15, Math.round(16 * m.scale))).px(4).flex_none().items_center().rounded(4)
         .border_1().border_color(t.border).text_size(m.tiny).text_color(t.dim)
-        .child("Resume"));
+        .child("Resume")));
   }
 
   closedSummaryRow(t, node, lines, baseIndent, m, rootIndent = null, onActivate = null) {
@@ -944,7 +948,7 @@ export class AgentList {
         .child(`${count} closed ${count === 1 ? "branch" : "branches"} · Show tree`));
   }
 
-  helperRow(t, parent, kid, { shown, listed, paneByTerm, curFocus }, leadLines, baseIndent, m, rootIndent = null, onActivate = null, hasSiblingsAfter = false) {
+  helperRow(t, parent, kid, { shown, listed, paneByTerm, curFocus }, leadLines, baseIndent, m, rootIndent = null, onActivate = null, hasSiblingsAfter = false, width = DEFAULT_SIDEBAR_WIDTH) {
     const { terminal: k, status, lines } = kid;
     const helperPane = paneByTerm.get(k.address);
     const isFocused = k.address === shown || Boolean(helperPane?.focused) || curFocus?.terminal === k.address;
@@ -998,21 +1002,22 @@ export class AgentList {
       .child(div().flex_1().min_w(0).truncate().text_size(m.sub)
         .text_color(isFocused ? t.foreground : t.dim)
         .child(k.name || k.template || k.program?.name || k.address))
-      .child(mark(t, status, false, m));
+      .child(mark(t, status, width < 195, m));
   }
 
-  spotlightRows(t, data, m, onActivate = null) {
+  spotlightRows(t, data, m, onActivate = null, width = DEFAULT_SIDEBAR_WIDTH) {
     return data.spotlight.map(({ agent: a, state }) => {
       const displayAgent = state === "blocked" && a.status !== "blocked" ? { ...a, status: "blocked" } : a;
       return this.agentRow(t, displayAgent, data.titles.get(a.address), data.helpers.get(a.address) ?? [], data.now, m, {
         prefix: "spotlight",
         showSpace: true,
         onActivate,
+        width,
       });
     });
   }
 
-  spotlightSection(t, data, m) {
+  spotlightSection(t, data, m, width = DEFAULT_SIDEBAR_WIDTH) {
     if (!data.spotlight.length) return [];
     const hasBlocked = data.spotlight.some(x => x.state === "blocked");
     const hasPinned = data.spotlight.some(x => x.agent.pinned);
@@ -1029,13 +1034,13 @@ export class AgentList {
         .border_color(t.border)
         .child(h_flex().h(Math.max(20, m.headH - 4)).px(8).gap(6).items_center().text_size(m.sub).font_medium()
           .text_color(hasBlocked ? t.blocked : t.dim)
-          .child(title)
-          .child(div().text_color(t.dim).opacity(0.8).child(String(data.spotlight.length))))
-        .children(this.spotlightRows(t, data, m)),
+          .child(div().min_w(0).truncate().child(title))
+          .child(div().flex_none().text_color(t.dim).opacity(0.8).child(String(data.spotlight.length))))
+        .children(this.spotlightRows(t, data, m, null, width)),
     ];
   }
 
-  terminalRow(t, item, lines, baseIndent, m, rootIndent = null, onActivate = null) {
+  terminalRow(t, item, lines, baseIndent, m, rootIndent = null, onActivate = null, width = DEFAULT_SIDEBAR_WIDTH) {
     const { pane: p, spaceId, spaceName, title } = item;
     const rowH = m.subRowH;
     const slotW = Math.max(14, m.subIcon);
@@ -1080,11 +1085,11 @@ export class AgentList {
       .child(div().flex_1().min_w(0).truncate()
         .text_color(p.focused ? t.foreground : t.muted)
         .child(title))
-      .when(Boolean(machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(machine)));
+      .when(Boolean(machine) && width >= 180, el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(machine)));
   }
 
   treeRowsForItems(t, items, data, m, baseIndent = 0, opts = {}) {
-    const { onActivate = null, rootIndent = null, spaceId = null } = opts;
+    const { onActivate = null, rootIndent = null, spaceId = null, width = DEFAULT_SIDEBAR_WIDTH } = opts;
     const spaceTerms = spaceId ? (data.terminalsBySpace?.get(spaceId) ?? []) : [];
     if (!items?.length && !spaceTerms.length) return [];
     const choices = helperChoices();
@@ -1113,7 +1118,7 @@ export class AgentList {
       const hasClosedRow = depth === 0 && node.closedNonGhost > 0;
 
       if (node.kind === "ghost") {
-        out.push(this.ghostParentRow(t, node, myLines, baseIndent, m, rootIndent, onActivate));
+        out.push(this.ghostParentRow(t, node, myLines, baseIndent, m, rootIndent, onActivate, width));
       } else {
         const a = node.item.agent;
         const kids = data.helpers.get(a.address) ?? [];
@@ -1132,11 +1137,12 @@ export class AgentList {
           famTotal: node.famTotal ?? 1,
           rootSid: node.rootSid || node.sid || "",
           onActivate,
+          width,
         }));
         if (!folded && kids.length) {
           const siblingsAfterHelpers = hasForkKids || hasClosedRow;
           for (const k of kids) {
-            out.push(this.helperRow(t, a, k, data, nextLead, baseIndent, m, rootIndent, onActivate, siblingsAfterHelpers));
+            out.push(this.helperRow(t, a, k, data, nextLead, baseIndent, m, rootIndent, onActivate, siblingsAfterHelpers, width));
           }
         }
       }
@@ -1158,7 +1164,7 @@ export class AgentList {
     });
     spaceTerms.forEach((termItem, idx) => {
       const connector = idx === spaceTerms.length - 1 ? "└" : "├";
-      out.push(this.terminalRow(t, termItem, [connector], baseIndent, m, rootIndent, onActivate));
+      out.push(this.terminalRow(t, termItem, [connector], baseIndent, m, rootIndent, onActivate, width));
     });
     return out;
   }
