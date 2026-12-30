@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, keys, layout, openOverlay, props, run, settings, shared, spaces, theme, updates, window } from "herdr";
+import { checking, closeOverlay, keys, layout, openOverlay, props, run, setShared, settings, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList } from "./agents.js";
 import { AgentDetails } from "./details.js";
 import { ForkRunner } from "./fork.js";
