@@ -1,28 +1,44 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, keys, layout, openOverlay, props, run, setShared, settings, shared, spaces, theme, updates, window } from "herdr";
+import { checking, closeOverlay, keys, layout, nextCommand, openOverlay, props, run, setShared, settings, shared, spaces, theme, updates, window } from "herdr";
 import { AgentList } from "./agents.js";
+import { SidebarConfig, openSidebarConfig } from "./config.js";
 import { AgentDetails } from "./details.js";
 import { ForkRunner } from "./fork.js";
 import { ForkTree } from "./tree.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList, markFill, spaceBadge } from "./spaces.js";
-import { RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, deadZoneSnapTarget, expanded, validExpanded, findNode, railWidth, resizeSidebar, sidebarMode, sidebarMetrics, sidebarWidthKey, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { CHROME_METRICS, RAIL, SIDEBAR, DEFAULT_SIDEBAR_WIDTH, deadZoneSnapTarget, expanded, validExpanded, findNode, formatSidebarFontSize, railWidth, resizeSidebar, sidebarMode, sidebarMetrics, sidebarWidthKey, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 const railDivider = (t, my) => h_flex().w_full().flex_none().justify_center().my(my)
   .child(div().w(24).h(1).bg(t.border));
 
+const FLYOUT_HEADER_H = 38;
+const FLYOUT_FOOTER_H = 30;
+
+function spotlightHeight(count, m) {
+  return Math.max(20, m.headH - 4) + count * m.subRowH + 13;
+}
+
+function spotlightBudget(listHeight, searchRow, m) {
+  if (typeof listHeight !== "number" || listHeight <= 0) return null;
+  const fixed = (searchRow ? m.searchH + 4 : 0) + m.headH + 1;
+  const remaining = listHeight - fixed;
+  if (remaining <= 0) return 0;
+  return Math.min(Math.floor(listHeight * 0.4), Math.floor(remaining / 2));
+}
+
 function flyoutHeight(rowCount, m, hasFooter = false) {
-  const header = 38;
-  const footer = hasFooter ? 30 : 0;
+  const footer = hasFooter ? FLYOUT_FOOTER_H : 0;
   const body = Math.max(1, rowCount) * (m.subRowH + 2) + 14;
-  return Math.max(116, Math.min(480, header + body + footer));
+  return Math.max(116, Math.min(480, FLYOUT_HEADER_H + body + footer));
 }
 
 export default class UnifiedSide extends View {
   init(_props, cx) {
     const options = props();
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
+    if (options?.config) { this.config = new SidebarConfig(options, cx); return; }
     if (options?.details) { this.details = new AgentDetails(options.details, cx); return; }
     if (options?.fork) { this.fork = new ForkRunner(options.fork, cx); return; }
     if (options?.tree) { this.tree = new ForkTree(options.tree, cx); return; }
@@ -37,6 +53,7 @@ export default class UnifiedSide extends View {
     }
     this.part = options?.part ?? "unified";
     this.liveWidth = null;
+    this.liveHeight = null;
     this.leftPressed = false;
     this.snapTimer = null;
     this.lastSnappedFrom = null;
@@ -46,6 +63,18 @@ export default class UnifiedSide extends View {
       this.spaces = new SpaceList(cx, persist);
       this.agents = new AgentList(cx, persist);
       this.scroll = ScrollHandle.new();
+      this.spotlightScroll = ScrollHandle.new();
+    }
+    if (this.part === "unified" && !checking()) {
+      cx.spawn(async cx => {
+        for (;;) {
+          const cmd = await nextCommand();
+          if (cmd === "font-size") {
+            openSidebarConfig("dialog");
+            cx.notify();
+          }
+        }
+      });
     }
   }
 
@@ -67,13 +96,21 @@ export default class UnifiedSide extends View {
       .when(Boolean(hint) && width >= 210, el => el.child(div().flex_none().text_size(m.hint).child(hint)));
   }
 
-  trackWidth(el, id) {
-    return el.id(id).on_size_change(({ width }, cx) => {
+  trackWidth(el, id, trackHeight = false) {
+    return el.id(id).on_size_change(({ width, height }, cx) => {
       const zoom = Number(settings()?.zoom) || 1;
-      const logical = Math.round(width / zoom);
-      if (logical <= 0 || logical === this.liveWidth) return;
-      this.liveWidth = logical;
-      cx.notify();
+      const logicalW = Math.round(width / zoom);
+      const logicalH = Math.round(height / zoom);
+      let changed = false;
+      if (logicalW > 0 && logicalW !== this.liveWidth) {
+        this.liveWidth = logicalW;
+        changed = true;
+      }
+      if (trackHeight && logicalH > 0 && logicalH !== this.liveHeight) {
+        this.liveHeight = logicalH;
+        changed = true;
+      }
+      if (changed) cx.notify();
     });
   }
 
@@ -125,7 +162,7 @@ export default class UnifiedSide extends View {
     }
   }
 
-  top(t, narrow, mac, width, m) {
+  top(t, narrow, mac, width) {
     const label = narrow ? "Expand sidebar" : sidebarMode() === "hide" ? "Hide sidebar" : "Fold sidebar";
     const toggle = this.button(t, "sheet-sidebar-toggle", "sidebar", label, toggleSidebar);
     const hasLights = mac && !window()?.fullscreen;
@@ -153,7 +190,7 @@ export default class UnifiedSide extends View {
     }
 
     if (hasLights) return withSnap(h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle));
-    return withSnap(h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width, m)).child(toggle));
+    return withSnap(h_flex().size_full().pt(11).pl(10).pr(8).gap(3).items_center().child(this.search(t, mac, width, CHROME_METRICS)).child(toggle));
   }
 
   heading(t, title, m, narrow = false) {
@@ -177,14 +214,20 @@ export default class UnifiedSide extends View {
         .child(settingsBtn);
     }
 
-    const settingsBtn = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
+    const fontBtn = h_flex().id("sheet-sidebar-config").size(26).flex_none().items_center().justify_center().rounded(7)
+      .text_size(12).font_medium().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+      .tooltip(`Sidebar font size (${formatSidebarFontSize(m.base)}px)`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => openSidebarConfig("popup"))
+      .child("Aa");
+    const settingsBtn = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"), CHROME_METRICS)
       .relative().when(hasUpdate, el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
     return this.trackWidth(h_flex().size_full().px(8).items_center().justify_between().border_t(1).border_color(t.border), "sidebar-foot-bar")
-      .child(h_flex().id("sheet-machines").h(28).min_w(0).px(8).gap(9).items_center().rounded(7)
-        .text_size(m.search).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
-        .child(icon(machine ? "server" : "monitor", m.icon))
-        .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", m.smIcon + 1)))
-      .child(settingsBtn);
+      .child(h_flex().id("sheet-machines").h(26).min_w(0).px(8).gap(9).items_center().rounded(7)
+        .text_size(CHROME_METRICS.search).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().on_click(openMachines)
+        .child(icon(machine ? "server" : "monitor", CHROME_METRICS.icon))
+        .child(div().min_w(0).truncate().child(label)).child(icon("chevron-down", CHROME_METRICS.smIcon + 1)))
+      .child(h_flex().gap(2).flex_none().items_center().child(fontBtn).child(settingsBtn));
   }
 
   revealSpace() {
@@ -271,10 +314,10 @@ export default class UnifiedSide extends View {
       const kids = agentData.bySpace.get(space.id) ?? [];
       const terms = agentData.terminalsBySpace?.get(space.id) ?? [];
       const helperCount = kids.reduce((n, item) => n + (agentData.helpers.get(item.agent.address)?.length ?? 0), 0);
-      header = h_flex().h(38).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+      header = h_flex().h(FLYOUT_HEADER_H).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
         .child(spaceBadge(space, t, fill, { active: true }))
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(t.foreground).child(space.name))
-        .when(Boolean(space.machine), el => el.child(div().flex_none().text_size(m.tiny).text_color(t.dim).child(space.machine)));
+        .when(Boolean(space.machine), el => el.child(div().flex_none().text_size(CHROME_METRICS.tiny).text_color(t.dim).child(space.machine)));
       bodyRows = (kids.length || terms.length)
         ? this.agents.treeRowsForItems(t, kids, agentData, m, 0, { onActivate: close, rootIndent: 10, spaceId: space.id })
         : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No open terminals")];
@@ -283,8 +326,8 @@ export default class UnifiedSide extends View {
         helperCount ? `${helperCount} ${helperCount === 1 ? "helper" : "helpers"}` : "",
         terms.length ? `${terms.length} ${terms.length === 1 ? "terminal" : "terminals"}` : "",
       ].filter(Boolean).join(" · ") || "Empty";
-      footer = h_flex().h(30).px(12).flex_none().items_center().justify_between().border_t(1).border_color(t.border)
-        .text_size(m.hint).text_color(t.dim)
+      footer = h_flex().h(FLYOUT_FOOTER_H).px(12).flex_none().items_center().justify_between().border_t(1).border_color(t.border)
+        .text_size(CHROME_METRICS.hint).text_color(t.dim)
         .child(countText)
         .child(div().id("flyout-expand-sidebar").text_color(t.accent).font_medium().cursor_pointer()
           .hover(s => s.text_color(t.foreground))
@@ -294,23 +337,23 @@ export default class UnifiedSide extends View {
       const hasBlocked = agentData.spotlight.some(x => x.state === "blocked");
       const hasPinned = agentData.spotlight.some(x => x.agent.pinned);
       const title = hasBlocked && hasPinned ? "Attention & Pinned" : hasBlocked ? "Needs you" : "Pinned";
-      header = h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+      header = h_flex().h(FLYOUT_HEADER_H).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().text_color(hasBlocked ? t.blocked : t.foreground).child(title))
-        .child(div().text_size(m.sub).text_color(t.dim).child(String(agentData.spotlight.length)));
+        .child(div().text_size(CHROME_METRICS.sub).text_color(t.dim).child(String(agentData.spotlight.length)));
       bodyRows = agentData.spotlight.length
         ? this.agents.spotlightRows(t, agentData, m, close)
         : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("All clear")];
     } else {
-      header = h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+      header = h_flex().h(FLYOUT_HEADER_H).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().text_color(t.foreground).child("Other agents"))
-        .child(div().text_size(m.sub).text_color(t.dim).child(String(agentData.orphans.length)));
+        .child(div().text_size(CHROME_METRICS.sub).text_color(t.dim).child(String(agentData.orphans.length)));
       bodyRows = agentData.orphans.length
         ? this.agents.treeRowsForItems(t, agentData.orphans, agentData, m, 0, { onActivate: close, rootIndent: 10 })
         : [h_flex().px(12).py(10).text_size(m.sub).text_color(t.dim).child("No other agents")];
     }
 
     return v_flex().id("unified-rail-flyout").track_focus(this.focus)
-      .size_full().min_h(0).bg(t.popover).text_size(m.base)
+      .size_full().min_h(0).bg(t.popover).text_size(CHROME_METRICS.base)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           close();
@@ -318,7 +361,7 @@ export default class UnifiedSide extends View {
         }
       })
       .when(Boolean(header), el => el.child(header))
-      .child(v_flex().id("flyout-scroll").flex_1().min_h(0).px(4).py(6)
+      .child(v_flex().id("flyout-scroll").text_size(m.base).flex_1().min_h(0).px(4).py(6)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .children(bodyRows))
       .when(Boolean(footer), el => el.child(footer));
@@ -341,12 +384,25 @@ export default class UnifiedSide extends View {
       this.narrow = narrow;
       this.revealSpace();
     }
-    return this.trackWidth(v_flex().size_full().min_h(0).text_size(m.base), "sidebar-unified-root")
+    const spotBudget = spotlight.length > 0 ? spotlightBudget(this.liveHeight, searchRow, m) : null;
+    const spotNatural = spotlight.length > 0 ? spotlightHeight(agentData.spotlight.length, m) : 0;
+    const spotBox = spotlight.length === 0 || spotBudget === 0
+      ? null
+      : spotBudget === null
+        ? v_flex().id("sheet-spotlight").flex_none().h_auto().max_h("40%").px(8)
+            .overflow_y_scrollbar().mode("hover").track_scroll(this.spotlightScroll)
+            .children(spotlight)
+        : spotNatural > spotBudget
+          ? v_flex().id("sheet-spotlight").flex_none().h(spotBudget).px(8)
+              .overflow_y_scrollbar().mode("hover").track_scroll(this.spotlightScroll)
+              .children(spotlight)
+          : v_flex().flex_none().px(8).children(spotlight);
+    return this.trackWidth(v_flex().size_full().min_h(0).text_size(m.base), "sidebar-unified-root", true)
       .on_window_mouse_move((e, cx) => {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).mb(4).child(this.search(t, mac, width, m))))
-      .when(spotlight.length > 0, el => el.child(v_flex().flex_none().px(8).children(spotlight)))
+      .when(Boolean(spotBox), el => el.child(spotBox))
       .when(narrow && railSpot.length > 0, el => el.child(
         v_flex().flex_none().gap(2).pt(2)
           .children(railSpot)
@@ -373,6 +429,7 @@ export default class UnifiedSide extends View {
   render(cx) {
     const t = theme();
     if (this.menu) return this.menu.render(t);
+    if (this.config) return this.config.render(t);
     if (this.details) return this.details.render(t);
     if (this.fork) return this.fork.render(t);
     if (this.tree) return this.tree.render(t);
@@ -387,7 +444,7 @@ export default class UnifiedSide extends View {
       this.observeSidebarWidth(node, width, cx);
     }
     switch (this.part) {
-      case "top": return this.top(t, narrow, window()?.platform === "macos", width, m);
+      case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow, m);
       default: return this.spaces ? this.unifiedList(t, narrow, window()?.platform === "macos", width, m) : div().size_full();
     }

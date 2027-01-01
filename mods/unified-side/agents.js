@@ -771,8 +771,7 @@ export class AgentList {
       : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const rowH = m.subRowH;
-    const slotW = Math.max(14, m.subIcon);
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const { slotW, chevronSlot } = m;
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
 
     return h_flex()
@@ -784,7 +783,7 @@ export class AgentList {
       .rounded(7)
       .flex_none()
       .items_center()
-      .text_size(showSpace ? m.base : Math.max(10, m.base - 0.5))
+      .text_size(showSpace ? m.base : Math.max(1, m.base - 0.5))
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover))
       .cursor_pointer()
@@ -861,8 +860,7 @@ export class AgentList {
   ghostParentRow(t, ghost, lines, baseIndent, m, rootIndent = null, onActivate = null, width = DEFAULT_SIDEBAR_WIDTH) {
     const tightRow = width < 180;
     const rowH = m.subRowH;
-    const slotW = Math.max(14, m.subIcon);
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const { slotW, chevronSlot } = m;
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     const resume = () => {
       onActivate?.();
@@ -887,7 +885,7 @@ export class AgentList {
       .rounded(7)
       .flex_none()
       .items_center()
-      .text_size(Math.max(10, m.base - 0.5))
+      .text_size(Math.max(1, m.base - 0.5))
       .hover(s => s.bg(t.hover))
       .cursor_pointer()
       .tooltip(`Closed parent conversation (${ghost.sid.slice(0, 8)}) — click to Resume, right-click for Fork Tree`)
@@ -918,8 +916,7 @@ export class AgentList {
 
   closedSummaryRow(t, node, lines, baseIndent, m, rootIndent = null, onActivate = null) {
     const rowH = m.helperRowH;
-    const slotW = Math.max(14, m.subIcon);
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const { slotW, chevronSlot } = m;
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     const count = node.closedNonGhost;
     const target = node.kind === "live"
@@ -952,7 +949,7 @@ export class AgentList {
     const { terminal: k, status, lines } = kid;
     const helperPane = paneByTerm.get(k.address);
     const isFocused = k.address === shown || Boolean(helperPane?.focused) || curFocus?.terminal === k.address;
-    const slotW = Math.max(14, m.subIcon);
+    const { slotW, chevronSlot } = m;
     const pic = appIcon(k.program, Math.max(10, m.subIcon - 2), t);
     const styledLines = lines.map((ch, idx) => {
       if (idx === 0 && hasSiblingsAfter) {
@@ -962,7 +959,6 @@ export class AgentList {
       return ch ? `${ch}s` : "";
     });
     const fullLines = [...leadLines, ...styledLines];
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     return h_flex()
       .id(`helper-${parent.address}-${k.address}`)
@@ -1043,8 +1039,7 @@ export class AgentList {
   terminalRow(t, item, lines, baseIndent, m, rootIndent = null, onActivate = null, width = DEFAULT_SIDEBAR_WIDTH) {
     const { pane: p, spaceId, spaceName, title } = item;
     const rowH = m.subRowH;
-    const slotW = Math.max(14, m.subIcon);
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
+    const { slotW, chevronSlot } = m;
     const treeIndent = rootIndent !== null ? rootIndent + baseIndent : 4 + chevronSlot + 6 + Math.round(m.icon / 2) - 1 + baseIndent;
     const machine = p.terminal?.includes("/") ? p.terminal.split("/")[0] : null;
     const pic = terminalProgramIcon(p.program, Math.max(11, m.subIcon - 1), p.focused ? t.foreground : t.dim);
@@ -1060,7 +1055,7 @@ export class AgentList {
       .rounded(7)
       .flex_none()
       .items_center()
-      .text_size(Math.max(10, m.base - 0.5))
+      .text_size(Math.max(1, m.base - 0.5))
       .when(p.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover))
       .cursor_pointer()

@@ -4,7 +4,7 @@ import { agents, checking, closeOverlay, exec, keys, knownAgents, machines, open
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 import { canForkTarget, openForkRunner } from "./fork.js";
 import { openForkTree } from "./tree.js";
-import { sidebarMetrics } from "./sidebar.js";
+import { CHROME_METRICS } from "./sidebar.js";
 
 const KNOWN_AGENTS_KEY = "new-menu.agents";
 
@@ -543,7 +543,7 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const m = sidebarMetrics();
+    const m = CHROME_METRICS;
     if (this.options.menu === "space-new") return this.spaceNewRender(t, m);
     const menu = this.menuItems();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;

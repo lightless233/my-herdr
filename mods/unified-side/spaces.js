@@ -582,8 +582,7 @@ export class SpaceList {
     const topStatus = spaceAgents.length > 0 && folded
       ? spaceAgents.reduce((top, x) => urgency(x.state) > urgency(top) ? x.state : top, null)
       : null;
-    const chevronSlot = Math.max(14, Math.round(16 * m.scale));
-    const addBtnSize = Math.max(18, Math.round(20 * m.scale));
+    const { chevronSlot, addBtnSize } = m;
     const showAdd = hovered || on;
     return v_flex()
       .relative()

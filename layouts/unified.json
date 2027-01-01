@@ -5,38 +5,6 @@
     "version": "0.1.21"
   },
   "options": {
-    "sidebar_font_size": {
-      "kind": "choice",
-      "label": "Sidebar font size",
-      "description": "Text size in the sidebar (px).",
-      "default": "13",
-      "choices": [
-        {
-          "value": "11",
-          "label": "11"
-        },
-        {
-          "value": "12",
-          "label": "12"
-        },
-        {
-          "value": "13",
-          "label": "13"
-        },
-        {
-          "value": "14",
-          "label": "14"
-        },
-        {
-          "value": "15",
-          "label": "15"
-        },
-        {
-          "value": "16",
-          "label": "16"
-        }
-      ]
-    },
     "pane_gaps": {
       "kind": "choice",
       "label": "Pane gaps",

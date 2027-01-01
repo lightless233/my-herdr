@@ -3,5 +3,13 @@
   "cloned_from": {
     "name": "sheet-side",
     "version": "0.1.21"
-  }
+  },
+  "palette": [
+    {
+      "title": "Sidebar font size",
+      "command": "unified-side.font-size",
+      "group": "Sidebar",
+      "words": "font size text scale unified"
+    }
+  ]
 }
